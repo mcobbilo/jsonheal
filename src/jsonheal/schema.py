@@ -1,0 +1,466 @@
+"""Zero-dependency schema introspector compiling schemas into a SchemaNode AST."""
+
+from __future__ import annotations
+
+import dataclasses
+import enum
+import types
+import typing
+import weakref
+from dataclasses import dataclass, field, replace
+from typing import Any, Literal, Union, get_args, get_origin
+
+_CLASS_CACHE: weakref.WeakKeyDictionary[type[Any], SchemaNode] = weakref.WeakKeyDictionary()
+_UNION_ORIGINS: tuple[Any, ...] = (Union, types.UnionType)
+
+_JSON_TYPE_MAP: dict[str, str] = {
+    "object": "object",
+    "array": "array",
+    "string": "string",
+    "integer": "integer",
+    "number": "number",
+    "boolean": "boolean",
+    "null": "null",
+}
+
+
+@dataclass(slots=True)
+class SchemaNode:
+    """Normalized internal AST node representing a target schema constraint."""
+
+    kind: str
+    properties: dict[str, SchemaNode] = field(default_factory=dict)
+    required: set[str] = field(default_factory=set)
+    items: SchemaNode | None = None
+    variants: list[SchemaNode] = field(default_factory=list)
+    literal_values: tuple[Any, ...] = ()
+    has_default: bool = False
+    default_value: Any = None
+    default_factory: Any | None = None
+    nullable: bool = False
+    target_cls: Any | None = None
+    additional_properties: SchemaNode | None = None
+    prefix_items: tuple[SchemaNode, ...] = ()
+    container_cls: type[Any] | None = None
+
+
+def _copy_node_into(src: SchemaNode, dst: SchemaNode) -> None:
+    """Populate a placeholder SchemaNode in-place for recursive $ref cycles."""
+    dst.kind = src.kind
+    dst.properties = src.properties
+    dst.required = src.required
+    dst.items = src.items
+    dst.variants = src.variants
+    dst.literal_values = src.literal_values
+    dst.has_default = src.has_default
+    dst.default_value = src.default_value
+    dst.default_factory = src.default_factory
+    dst.nullable = src.nullable
+    dst.target_cls = src.target_cls
+    dst.additional_properties = src.additional_properties
+    dst.prefix_items = src.prefix_items
+    dst.container_cls = src.container_cls
+
+
+def _resolve_json_pointer(root: dict[str, Any], ref: str) -> dict[str, Any] | None:
+    """Resolve an internal JSON pointer such as '#/$defs/Node'."""
+    if not ref.startswith("#/"):
+        return None
+    parts = ref[2:].split("/")
+    cur: Any = root
+    for raw_part in parts:
+        part = raw_part.replace("~1", "/").replace("~0", "~")
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        else:
+            return None
+    return cur if isinstance(cur, dict) else None
+
+
+def _compile_json_schema(
+    schema: dict[str, Any],
+    root: dict[str, Any],
+    ref_cache: dict[str, SchemaNode],
+) -> SchemaNode:
+    """Compile a JSON Schema dictionary with local $ref resolution and cycle protection."""
+    if "$ref" in schema and isinstance(schema["$ref"], str):
+        ref = schema["$ref"]
+        if ref in ref_cache:
+            target_node = ref_cache[ref]
+        else:
+            placeholder = SchemaNode(kind="any")
+            ref_cache[ref] = placeholder
+            target_dict = _resolve_json_pointer(root, ref)
+            if target_dict is not None:
+                compiled_target = _compile_json_schema(target_dict, root, ref_cache)
+                _copy_node_into(compiled_target, placeholder)
+            target_node = placeholder
+        if "default" in schema:
+            return replace(target_node, has_default=True, default_value=schema["default"])
+        return target_node
+
+    node: SchemaNode | None = None
+
+    if "const" in schema:
+        const_val = schema["const"]
+        node = SchemaNode(
+            kind="literal",
+            literal_values=(const_val,),
+            nullable=(const_val is None),
+        )
+    elif "enum" in schema and isinstance(schema["enum"], list):
+        vals = tuple(schema["enum"])
+        node = SchemaNode(
+            kind="literal",
+            literal_values=vals,
+            nullable=(None in vals),
+        )
+    elif "allOf" in schema and isinstance(schema["allOf"], list):
+        merged_props: dict[str, SchemaNode] = {}
+        merged_req: set[str] = set()
+        merged_kind = "any"
+        merged_addl: SchemaNode | None = None
+        for sub in schema["allOf"]:
+            if isinstance(sub, dict):
+                sub_node = _compile_json_schema(sub, root, ref_cache)
+                if sub_node.kind != "any":
+                    merged_kind = sub_node.kind
+                merged_props.update(sub_node.properties)
+                merged_req.update(sub_node.required)
+                if sub_node.additional_properties is not None:
+                    merged_addl = sub_node.additional_properties
+        if merged_props or merged_req:
+            merged_kind = "object"
+        node = SchemaNode(
+            kind=merged_kind,
+            properties=merged_props,
+            required=merged_req,
+            additional_properties=merged_addl,
+        )
+    elif "anyOf" in schema or "oneOf" in schema:
+        raw_variants = schema.get("anyOf") or schema.get("oneOf")
+        if isinstance(raw_variants, list):
+            compiled_variants: list[SchemaNode] = []
+            nullable = False
+            for var in raw_variants:
+                if isinstance(var, dict):
+                    vn = _compile_json_schema(var, root, ref_cache)
+                    if vn.kind == "null":
+                        nullable = True
+                    else:
+                        if vn.nullable:
+                            nullable = True
+                        compiled_variants.append(vn)
+            if len(compiled_variants) == 1 and nullable:
+                node = replace(compiled_variants[0], nullable=True)
+            elif len(compiled_variants) == 1:
+                node = compiled_variants[0]
+            elif compiled_variants:
+                node = SchemaNode(
+                    kind="union",
+                    variants=compiled_variants,
+                    nullable=nullable,
+                )
+            else:
+                node = SchemaNode(kind="null", nullable=True)
+
+    if node is None:
+        raw_type = schema.get("type")
+        if isinstance(raw_type, list):
+            non_null = [t for t in raw_type if t != "null"]
+            nullable = "null" in raw_type
+            if len(non_null) == 1:
+                sub_schema = dict(schema)
+                sub_schema["type"] = non_null[0]
+                compiled = _compile_json_schema(sub_schema, root, ref_cache)
+                node = replace(compiled, nullable=nullable)
+            elif len(non_null) > 1:
+                variants: list[SchemaNode] = []
+                for t in non_null:
+                    sub_schema = dict(schema)
+                    sub_schema["type"] = t
+                    variants.append(_compile_json_schema(sub_schema, root, ref_cache))
+                node = SchemaNode(kind="union", variants=variants, nullable=nullable)
+            else:
+                node = SchemaNode(kind="null", nullable=True)
+        else:
+            kind = _JSON_TYPE_MAP.get(raw_type, "any") if isinstance(raw_type, str) else "any"
+            if kind == "any" and ("properties" in schema or "required" in schema):
+                kind = "object"
+            elif kind == "any" and ("items" in schema or "prefixItems" in schema):
+                kind = "array"
+
+            if kind == "object":
+                props: dict[str, SchemaNode] = {}
+                raw_props = schema.get("properties")
+                if isinstance(raw_props, dict):
+                    for k, v in raw_props.items():
+                        if isinstance(v, dict):
+                            props[str(k)] = _compile_json_schema(v, root, ref_cache)
+                raw_req = schema.get("required")
+                req_set = {str(x) for x in raw_req} if isinstance(raw_req, list) else set()
+                addl = schema.get("additionalProperties")
+                addl_node = (
+                    _compile_json_schema(addl, root, ref_cache)
+                    if isinstance(addl, dict)
+                    else None
+                )
+                node = SchemaNode(
+                    kind="object",
+                    properties=props,
+                    required=req_set,
+                    additional_properties=addl_node,
+                )
+            elif kind == "array":
+                items_raw = schema.get("items")
+                items_node = (
+                    _compile_json_schema(items_raw, root, ref_cache)
+                    if isinstance(items_raw, dict)
+                    else None
+                )
+                prefix_raw = schema.get("prefixItems")
+                prefix_nodes: tuple[SchemaNode, ...] = ()
+                if isinstance(prefix_raw, list):
+                    prefix_nodes = tuple(
+                        _compile_json_schema(p, root, ref_cache)
+                        for p in prefix_raw
+                        if isinstance(p, dict)
+                    )
+                node = SchemaNode(
+                    kind="array",
+                    items=items_node,
+                    prefix_items=prefix_nodes,
+                )
+            else:
+                node = SchemaNode(kind=kind, nullable=(kind == "null"))
+
+    if "default" in schema:
+        node = replace(node, has_default=True, default_value=schema["default"])
+    return node
+
+
+def _unwrap_annotated_and_req(tp: Any) -> tuple[Any, bool | None]:
+    """Unwrap Annotated/Required/NotRequired wrappers without importing Python 3.11+ symbols."""
+    req_override: bool | None = None
+    cur = tp
+    req_sym = getattr(typing, "Required", None)
+    not_req_sym = getattr(typing, "NotRequired", None)
+
+    while True:
+        origin = get_origin(cur)
+        if origin is None:
+            break
+        origin_name = getattr(origin, "__name__", "")
+        if origin is typing.Annotated or origin_name == "Annotated":
+            args = get_args(cur)
+            if args:
+                cur = args[0]
+                continue
+            break
+        if (req_sym is not None and origin is req_sym) or origin_name == "Required":
+            req_override = True
+            args = get_args(cur)
+            if args:
+                cur = args[0]
+                continue
+            break
+        if (not_req_sym is not None and origin is not_req_sym) or origin_name == "NotRequired":
+            req_override = False
+            args = get_args(cur)
+            if args:
+                cur = args[0]
+                continue
+            break
+        break
+    return cur, req_override
+
+
+def _safe_type_hints(cls: Any) -> dict[str, Any]:
+    try:
+        return typing.get_type_hints(cls, include_extras=True)
+    except NameError:
+        try:
+            return typing.get_type_hints(cls, localns=vars(typing), include_extras=True)
+        except Exception:
+            ann = getattr(cls, "__annotations__", None)
+            return dict(ann) if isinstance(ann, dict) else {}
+    except Exception:
+        ann = getattr(cls, "__annotations__", None)
+        return dict(ann) if isinstance(ann, dict) else {}
+
+
+def _compile_typed_dict(cls: Any, seen: dict[type[Any], SchemaNode]) -> SchemaNode:
+    placeholder = SchemaNode(kind="object")
+    seen[cls] = placeholder
+    hints = _safe_type_hints(cls)
+    raw_req: frozenset[str] = getattr(cls, "__required_keys__", frozenset())
+    raw_opt: frozenset[str] = getattr(cls, "__optional_keys__", frozenset())
+    props: dict[str, SchemaNode] = {}
+    req: set[str] = set()
+
+    for name, ann in hints.items():
+        inner, req_override = _unwrap_annotated_and_req(ann)
+        props[name] = _compile_type(inner, seen)
+        if req_override is True:
+            req.add(name)
+        elif req_override is False:
+            continue
+        elif name in raw_req or (name not in raw_opt and getattr(cls, "__total__", True)):
+            req.add(name)
+
+    compiled = SchemaNode(kind="object", properties=props, required=req)
+    _copy_node_into(compiled, placeholder)
+    return placeholder
+
+
+def _compile_dataclass(cls: type[Any], seen: dict[type[Any], SchemaNode]) -> SchemaNode:
+    placeholder = SchemaNode(kind="object", target_cls=cls)
+    seen[cls] = placeholder
+    hints = _safe_type_hints(cls)
+    props: dict[str, SchemaNode] = {}
+    req: set[str] = set()
+
+    for f in dataclasses.fields(cls):
+        if not f.init:
+            continue
+        ann = hints.get(f.name, f.type if not isinstance(f.type, str) else Any)
+        inner, _ = _unwrap_annotated_and_req(ann)
+        field_node = _compile_type(inner, seen)
+        if f.default is not dataclasses.MISSING:
+            field_node = replace(field_node, has_default=True, default_value=f.default)
+        elif f.default_factory is not dataclasses.MISSING:
+            field_node = replace(field_node, default_factory=f.default_factory)
+        else:
+            req.add(f.name)
+        props[f.name] = field_node
+
+    compiled = SchemaNode(kind="object", properties=props, required=req, target_cls=cls)
+    _copy_node_into(compiled, placeholder)
+    return placeholder
+
+
+def _compile_type(tp: Any, seen: dict[type[Any], SchemaNode]) -> SchemaNode:
+    tp, _ = _unwrap_annotated_and_req(tp)
+
+    if tp is Any:
+        return SchemaNode(kind="any", nullable=True)
+    if tp is None or tp is type(None):
+        return SchemaNode(kind="null", nullable=True)
+
+    # Check bool BEFORE int because bool subclasses int in Python
+    if tp is bool:
+        return SchemaNode(kind="boolean")
+    if tp is int:
+        return SchemaNode(kind="integer")
+    if tp is float:
+        return SchemaNode(kind="number")
+    if tp is str:
+        return SchemaNode(kind="string")
+
+    if isinstance(tp, type):
+        if tp in seen:
+            return seen[tp]
+        if tp in _CLASS_CACHE:
+            return _CLASS_CACHE[tp]
+        if issubclass(tp, enum.Enum):
+            node = SchemaNode(
+                kind="literal",
+                literal_values=tuple(member.value for member in tp),
+                target_cls=tp,
+            )
+            _CLASS_CACHE[tp] = node
+            return node
+        if typing.is_typeddict(tp):
+            node = _compile_typed_dict(tp, seen)
+            _CLASS_CACHE[tp] = node
+            return node
+        if dataclasses.is_dataclass(tp):
+            node = _compile_dataclass(tp, seen)
+            _CLASS_CACHE[tp] = node
+            return node
+        if hasattr(tp, "model_json_schema") and callable(tp.model_json_schema):
+            raw_js = tp.model_json_schema()
+            if isinstance(raw_js, dict):
+                compiled = _compile_json_schema(raw_js, raw_js, {})
+                node = replace(compiled, target_cls=tp)
+                _CLASS_CACHE[tp] = node
+                return node
+        if tp is list:
+            return SchemaNode(kind="array")
+        if tp in (set, frozenset, tuple):
+            return SchemaNode(kind="array", container_cls=tp)
+        if tp is dict:
+            return SchemaNode(kind="object")
+
+    origin = get_origin(tp)
+    if origin is None:
+        return SchemaNode(kind="any")
+
+    args = get_args(tp)
+    if origin in _UNION_ORIGINS:
+        nullable = any(a is type(None) or a is None for a in args)
+        non_none = [a for a in args if a is not type(None) and a is not None]
+        if len(non_none) == 1:
+            inner = _compile_type(non_none[0], seen)
+            return replace(inner, nullable=True) if nullable else inner
+        variants = [_compile_type(a, seen) for a in non_none]
+        return SchemaNode(
+            kind="union",
+            variants=variants,
+            nullable=nullable or any(v.nullable for v in variants),
+        )
+
+    if origin is Literal:
+        return SchemaNode(
+            kind="literal",
+            literal_values=args,
+            nullable=(None in args),
+        )
+
+    if origin in (list, set, frozenset):
+        item_node = _compile_type(args[0], seen) if args else None
+        c_cls = origin if origin in (set, frozenset) else None
+        return SchemaNode(kind="array", items=item_node, container_cls=c_cls)
+
+    if origin is tuple:
+        if len(args) == 2 and args[1] is Ellipsis:
+            return SchemaNode(
+                kind="array",
+                items=_compile_type(args[0], seen),
+                container_cls=tuple,
+            )
+        if args:
+            return SchemaNode(
+                kind="array",
+                prefix_items=tuple(_compile_type(a, seen) for a in args),
+                container_cls=tuple,
+            )
+        return SchemaNode(kind="array", container_cls=tuple)
+
+    if origin is dict:
+        val_node = _compile_type(args[1], seen) if len(args) >= 2 else None
+        return SchemaNode(kind="object", additional_properties=val_node)
+
+    return SchemaNode(kind="any")
+
+
+def compile_schema(schema: Any) -> SchemaNode:
+    """Compile any supported schema object into a normalized SchemaNode AST."""
+    if isinstance(schema, SchemaNode):
+        return schema
+
+    if isinstance(schema, dict):
+        return _compile_json_schema(schema, schema, {})
+
+    if hasattr(schema, "model_json_schema") and callable(schema.model_json_schema):
+        if isinstance(schema, type) and schema in _CLASS_CACHE:
+            return _CLASS_CACHE[schema]
+        raw_js = schema.model_json_schema()
+        if isinstance(raw_js, dict):
+            compiled = _compile_json_schema(raw_js, raw_js, {})
+            node = replace(compiled, target_cls=schema)
+            if isinstance(schema, type):
+                _CLASS_CACHE[schema] = node
+            return node
+
+    return _compile_type(schema, {})
