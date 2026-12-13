@@ -369,6 +369,10 @@ def _get_key_alias_map(node: SchemaNode) -> dict[str, str]:
     alias_map = node.key_alias_map
     if alias_map is None:
         alias_map = _build_key_alias_map(node.properties)
+        if node.extra_key_aliases:
+            for canon, target_prop in node.extra_key_aliases.items():
+                if canon not in alias_map and target_prop in node.properties:
+                    alias_map[canon] = target_prop
         node.key_alias_map = alias_map
     return alias_map
 
@@ -406,7 +410,7 @@ def _prepare_object_dict(
                 remapped[k] = v
         working = remapped
 
-    if strip_extra_fields and node.properties:
+    if (strip_extra_fields or node.forbid_extra) and node.properties:
         working = {k: v for k, v in working.items() if k in node.properties}
 
     return working

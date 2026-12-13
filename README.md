@@ -8,10 +8,10 @@
 
 ## Key Features
 
-- **Strictly Zero Runtime Dependencies:** `dependencies = []` in `pyproject.toml`. Supports JSON Schema `dict`s (including cycle-safe `$defs`/`$ref`, `anyOf`/`oneOf`/`allOf`), `TypedDict`, `@dataclass`, and Pydantic v2 models (via duck-typing `model_json_schema()` and `model_validate()` without importing `pydantic`).
-- **Smart Prose & Fence Detection:** Avoids the classic *prose bracket trap* (`Sure! Per rule [1], here is the payload:\n```json\n{"action": "buy"}\n````), numbered-list preambles (`1. Here is the result: {"a": 1}`), and prose templates (`Format is {key: value}. Output: {"a": 1}`) identically in batch and 1-character streaming modes.
-- **Amortized Linear-Time Streaming (`StreamRepairer`):** Feeds token chunks incrementally without full-buffer re-scans, clones only the active open container spine using Copy-on-Write (`_CowDict`/`_CowList`) closed-subtree caching (isolating caller mutations at any depth in $\mathcal{O}(\text{depth})$ per chunk), handles split `\uXXXX` and surrogate pairs cleanly, suppresses phantom incomplete keys and flickering partial keywords during `feed()`, and guarantees `StreamRepairer.finalize() == repair(raw)`.
-- **Schema-Guided Healing:** Deterministic key ordering across `PYTHONHASHSEED`s, `camelCase` / `kebab-case` / `snake_case` normalization, currency/percent/locale number cleaning (`"$1,250.50"` → `1250.5`, `"€1.234,56"` → `1234.56`), scalar-to-list wrapping, double-encoded JSON unwrapping, `Literal`/`Enum` casing repair, `Enum`/`set` default serialization, extra-field pruning, and iterative deep-tree safety (1,500+ recursive levels without `RecursionError`).
+- **Strictly Zero Runtime Dependencies:** `dependencies = []` in `pyproject.toml`. Supports JSON Schema `dict`s (including cycle-safe `#` and `#/$defs/...` `$ref` pointers, `"additionalProperties": false`, `anyOf`/`oneOf`/`allOf`), `TypedDict`, `@dataclass`, `NewType`, and Pydantic v2 models (`BaseModel`, `RootModel`, `ConfigDict(extra="forbid")`, `Field(alias=...)`, and recursive/discriminated unions via duck-typing without importing `pydantic`).
+- **Smart Prose & Fence Detection:** Avoids the classic *prose bracket trap* (`Sure! Per rule [1], here is the payload:\n```json\n{"action": "buy"}\n````), CommonMark fence info attributes (` ```json title="out.json" `), numbered-list preambles (`1. Here is the result: {"a": 1}`), and prose templates (`Format is {key: value}. Output: {"a": 1}`) identically in batch and 1-character streaming modes.
+- **Amortized Linear-Time Streaming (`StreamRepairer`):** Feeds token chunks incrementally (including schema-enabled streaming via closed-subtree and open-spine prefix memoization), isolates arbitrarily many retained snapshots via Clone-on-Read Copy-on-Write (`_CowDict`/`_CowList`) wrappers (`pickle` and `copy.deepcopy` safe), handles split `\uXXXX` and surrogate pairs cleanly, suppresses phantom incomplete keys and flickering partial keywords during `feed()`, and guarantees `StreamRepairer.finalize() == repair(raw)`.
+- **Schema-Guided Healing:** Discriminator-aware tagged union resolution (`BuyOrder | SellOrder`), recursive `Optional[Self]` healing and hydration, deterministic key ordering across `PYTHONHASHSEED`s, `camelCase` / `kebab-case` / `snake_case` normalization, currency/percent/locale number cleaning (`"$1,250.50"` → `1250.5`, `"€1.234,56"` → `1234.56`), scalar-to-list wrapping, double-encoded JSON unwrapping, `Literal`/`Enum` casing repair, `Enum`/`set`/`NaN` default sanitization, extra-field pruning, and iterative deep-tree safety (1,500+ recursive levels without `RecursionError`).
 - **PEP 561 Typed:** Ships `py.typed` and passes `mypy --strict` and `ruff check` with zero warnings.
 
 ---
@@ -111,11 +111,11 @@ Measured on Apple Silicon (`arm64`, `benchmarks/bench_repair.py`) with a **51,34
 
 | Interpreter | Batch `repair()` Median (50 iters) | Streaming (1,007 × ~50B chunks) | Streaming (12,836 × 4B tokens) |
 | --- | --- | --- | --- |
-| Python 3.10 | **4.96 ms** | **10.6 ms** (`10.6 µs/chunk`) | **~39 ms** (`~3.0 µs/token`) |
-| Python 3.11 | **3.45 ms** | **7.6 ms** (`7.6 µs/chunk`) | **~29 ms** (`~2.3 µs/token`) |
-| Python 3.12 | **3.32 ms** | **7.1 ms** (`7.1 µs/chunk`) | **~29 ms** (`~2.3 µs/token`) |
-| Python 3.13 | **3.92 ms** | **7.8 ms** (`7.7 µs/chunk`) | **~31 ms** (`~2.4 µs/token`) |
-| Python 3.14 | **3.13 ms** | **6.9 ms** (`6.9 µs/chunk`) | **~27 ms** (`~2.1 µs/token`) |
+| Python 3.10 | **4.66 ms** | **11.0 ms** (`10.9 µs/chunk`) | **~47 ms** (`~3.7 µs/token`, `4.14x` / `4x` size) |
+| Python 3.11 | **3.56 ms** | **8.4 ms** (`8.4 µs/chunk`) | **~36 ms** (`~2.8 µs/token`, `4.14x` / `4x` size) |
+| Python 3.12 | **3.51 ms** | **7.6 ms** (`7.6 µs/chunk`) | **~31 ms** (`~2.4 µs/token`, `4.02x` / `4x` size) |
+| Python 3.13 | **4.06 ms** | **8.4 ms** (`8.3 µs/chunk`) | **~36 ms** (`~2.8 µs/token`, `4.18x` / `4x` size) |
+| Python 3.14 | **2.92 ms** | **7.7 ms** (`7.6 µs/chunk`) | **~34 ms** (`~2.7 µs/token`, `3.98x` / `4x` size) |
 
 Run locally with:
 
@@ -128,6 +128,7 @@ uv run python benchmarks/bench_repair.py
 ## Boundary Notes
 
 - **Ambiguous Unescaped Quotes:** When an LLM omits backslash escapes around interior double quotes, `jsonheal` resolves whether `"` closes the string or is interior via bounded deterministic lookahead (`:`, `,`, `}`, `]`, comments, or a newline followed by a new key/value). Inputs with inherent lexical ambiguity—such as `{"a": "foo", "b": "bar"}` corrupted into `{"a": "foo", "b" is fine"}`—resolve deterministically without exponential backtracking.
+- **Monotonic Root Snapshots in `StreamRepairer`:** Unconfirmed top-level scalars (`"True enough, here is {...}"`) are held during `feed()` until a closing markdown fence or `finalize()` confirms no JSON container follows, ensuring `feed()` never flickers root types or regresses from a non-`None` snapshot back to `None`.
 - **Big-Integer DoS Guard:** Unquoted integers exceeding Python's `sys.get_int_max_str_digits()` limit (4,300 digits by default, CVE-2020-10735) are preserved losslessly as `str` rather than disabling CPython's quadratic bigint conversion guard.
 
 ---

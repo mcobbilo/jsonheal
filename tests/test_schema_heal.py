@@ -5,7 +5,7 @@ from __future__ import annotations
 import sys
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Annotated, Any, Literal, Optional, TypedDict, Union
+from typing import Annotated, Any, ClassVar, Literal, NewType, Optional, TypedDict, Union
 
 import pytest
 
@@ -353,4 +353,77 @@ def test_optional_nested_object_defaults_to_none() -> None:
     assert isinstance(inst, ProfileWithOptionalAddress)
     assert inst.name == "Ada"
     assert inst.address is None
+
+
+def test_additional_properties_false_auto_strips_extra_fields() -> None:
+    strict_schema = {
+        "type": "object",
+        "properties": {"api_host": {"type": "string"}, "max_retries": {"type": "integer"}},
+        "required": ["api_host"],
+        "additionalProperties": False,
+    }
+    raw = '{"apiHost": "localhost", "maxRetries": "5", "hallucinatedField": "ignore"}'
+    assert repair(raw, schema=strict_schema) == {"api_host": "localhost", "max_retries": 5}
+
+
+def test_pydantic_v2_duck_typed_field_aliases_remap_python_names() -> None:
+    class _FakeFieldInfo:
+        def __init__(self, alias: str | None = None) -> None:
+            self.alias = alias
+
+    class _AliasedModel:
+        model_fields: ClassVar[dict[str, _FakeFieldInfo]] = {
+            "internal_id": _FakeFieldInfo(alias="id"),
+            "full_name": _FakeFieldInfo(alias="fullName"),
+        }
+
+        def __init__(self, **data: Any) -> None:
+            self.internal_id = data["id"]
+            self.full_name = data["fullName"]
+
+        @classmethod
+        def model_json_schema(cls) -> dict[str, Any]:
+            return {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer"},
+                    "fullName": {"type": "string"},
+                },
+                "required": ["id", "fullName"],
+                "additionalProperties": False,
+            }
+
+        @classmethod
+        def model_validate(cls, obj: Any) -> _AliasedModel:
+            if set(obj.keys()) - {"id", "fullName"}:
+                raise ValueError("extra_forbidden")
+            return cls(**obj)
+
+    inst = repair(
+        '{"internal_id": "42", "full_name": "Ada", "extra": 1}',
+        schema=_AliasedModel,
+        return_instance=True,
+    )
+    assert isinstance(inst, _AliasedModel)
+    assert inst.internal_id == 42
+    assert inst.full_name == "Ada"
+
+
+def test_newtype_and_root_hash_ref_resolution() -> None:
+    user_id_type = NewType("UserId", int)
+    assert repair('"$105"', schema=user_id_type) == 105
+
+    root_ref_schema = {
+        "type": "object",
+        "properties": {
+            "val": {"type": "integer"},
+            "next": {"anyOf": [{"$ref": "#"}, {"type": "null"}], "default": None},
+        },
+        "required": ["val"],
+    }
+    assert repair('{"val": "1", "next": {"val": "2"}}', schema=root_ref_schema) == {
+        "val": 1,
+        "next": {"val": 2, "next": None},
+    }
+
 

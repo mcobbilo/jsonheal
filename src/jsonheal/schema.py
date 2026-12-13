@@ -40,8 +40,10 @@ class SchemaNode:
     nullable: bool = False
     target_cls: Any | None = None
     additional_properties: SchemaNode | None = None
+    forbid_extra: bool = False
     prefix_items: tuple[SchemaNode, ...] = ()
     container_cls: type[Any] | None = None
+    extra_key_aliases: dict[str, str] | None = None
     key_alias_map: dict[str, str] | None = None
     _placeholder_src: SchemaNode | None = None
 
@@ -60,8 +62,10 @@ def _copy_node_into(src: SchemaNode, dst: SchemaNode) -> None:
     dst.nullable = src.nullable
     dst.target_cls = src.target_cls
     dst.additional_properties = src.additional_properties
+    dst.forbid_extra = src.forbid_extra
     dst.prefix_items = src.prefix_items
     dst.container_cls = src.container_cls
+    dst.extra_key_aliases = src.extra_key_aliases
     dst.key_alias_map = src.key_alias_map
     dst._placeholder_src = None
 
@@ -97,10 +101,13 @@ def _resolve_placeholders(root: SchemaNode) -> None:
                 cur.target_cls = src.target_cls
             if cur.additional_properties is None:
                 cur.additional_properties = src.additional_properties
+            cur.forbid_extra = cur.forbid_extra or src.forbid_extra
             if not cur.prefix_items:
                 cur.prefix_items = src.prefix_items
             if cur.container_cls is None:
                 cur.container_cls = src.container_cls
+            if cur.extra_key_aliases is None:
+                cur.extra_key_aliases = src.extra_key_aliases
             cur.key_alias_map = src.key_alias_map
             cur._placeholder_src = None
         elif src is cur:
@@ -122,7 +129,9 @@ def _resolve_placeholders(root: SchemaNode) -> None:
 
 
 def _resolve_json_pointer(root: dict[str, Any], ref: str) -> dict[str, Any] | None:
-    """Resolve an internal JSON pointer such as '#/$defs/Node'."""
+    """Resolve an internal JSON pointer such as '#' or '#/$defs/Node'."""
+    if ref == "#":
+        return root
     if not ref.startswith("#/"):
         return None
     parts = ref[2:].split("/")
@@ -182,6 +191,7 @@ def _compile_json_schema(
         merged_req: set[str] = set()
         merged_kind = "any"
         merged_addl: SchemaNode | None = None
+        merged_forbid = False
         for sub in schema["allOf"]:
             if isinstance(sub, dict):
                 sub_node = _compile_json_schema(sub, root, ref_cache)
@@ -191,6 +201,8 @@ def _compile_json_schema(
                 merged_req.update(sub_node.required)
                 if sub_node.additional_properties is not None:
                     merged_addl = sub_node.additional_properties
+                if sub_node.forbid_extra:
+                    merged_forbid = True
         if merged_props or merged_req:
             merged_kind = "object"
         node = SchemaNode(
@@ -198,6 +210,7 @@ def _compile_json_schema(
             properties=merged_props,
             required=merged_req,
             additional_properties=merged_addl,
+            forbid_extra=merged_forbid,
         )
     elif "anyOf" in schema or "oneOf" in schema:
         raw_variants = schema.get("anyOf") or schema.get("oneOf")
@@ -272,6 +285,7 @@ def _compile_json_schema(
                     properties=props,
                     required=req_set,
                     additional_properties=addl_node,
+                    forbid_extra=(addl is False),
                 )
             elif kind == "array":
                 items_raw = schema.get("items")
@@ -309,6 +323,9 @@ def _unwrap_annotated_and_req(tp: Any) -> tuple[Any, bool | None]:
     not_req_sym = getattr(typing, "NotRequired", None)
 
     while True:
+        if hasattr(cur, "__supertype__"):
+            cur = cur.__supertype__
+            continue
         origin = get_origin(cur)
         if origin is None:
             break
@@ -451,9 +468,8 @@ def _compile_type(tp: Any, seen: dict[type[Any], SchemaNode]) -> SchemaNode:
         if hasattr(tp, "model_json_schema") and callable(tp.model_json_schema):
             raw_js = tp.model_json_schema()
             if isinstance(raw_js, dict):
-                compiled = _compile_json_schema(raw_js, raw_js, {})
-                _resolve_placeholders(compiled)
-                node = replace(compiled, target_cls=tp)
+                compiled = _compile_root_json_schema(raw_js)
+                node = _attach_pydantic_duck_metadata(compiled, tp)
                 _CLASS_CACHE[tp] = node
                 return node
         if tp is list:
@@ -515,24 +531,51 @@ def _compile_type(tp: Any, seen: dict[type[Any], SchemaNode]) -> SchemaNode:
     return SchemaNode(kind="any")
 
 
+def _compile_root_json_schema(raw_js: dict[str, Any]) -> SchemaNode:
+    """Compile a root JSON Schema dict with support for self-root '#' $ref pointers."""
+    root_ph = SchemaNode(kind="any")
+    root_ph._placeholder_src = root_ph
+    ref_cache: dict[str, SchemaNode] = {"#": root_ph}
+    compiled = _compile_json_schema(raw_js, raw_js, ref_cache)
+    _copy_node_into(compiled, root_ph)
+    _resolve_placeholders(root_ph)
+    return root_ph
+
+
+def _attach_pydantic_duck_metadata(compiled: SchemaNode, schema_cls: Any) -> SchemaNode:
+    """Attach target_cls and any duck-typed model_fields alias mappings (zero pydantic import)."""
+    extra_aliases: dict[str, str] | None = None
+    model_fields = getattr(schema_cls, "model_fields", None)
+    if isinstance(model_fields, dict) and compiled.properties:
+        alias_pairs: dict[str, str] = {}
+        for fname, finfo in model_fields.items():
+            if not isinstance(fname, str):
+                continue
+            alias = getattr(finfo, "alias", None)
+            if isinstance(alias, str) and alias in compiled.properties and fname != alias:
+                canon = fname.replace("_", "").replace("-", "").lower()
+                if canon:
+                    alias_pairs[canon] = alias
+        if alias_pairs:
+            extra_aliases = alias_pairs
+    return replace(compiled, target_cls=schema_cls, extra_key_aliases=extra_aliases)
+
+
 def compile_schema(schema: Any) -> SchemaNode:
     """Compile any supported schema object into a normalized SchemaNode AST."""
     if isinstance(schema, SchemaNode):
         return schema
 
     if isinstance(schema, dict):
-        compiled_js = _compile_json_schema(schema, schema, {})
-        _resolve_placeholders(compiled_js)
-        return compiled_js
+        return _compile_root_json_schema(schema)
 
     if hasattr(schema, "model_json_schema") and callable(schema.model_json_schema):
         if isinstance(schema, type) and schema in _CLASS_CACHE:
             return _CLASS_CACHE[schema]
         raw_js = schema.model_json_schema()
         if isinstance(raw_js, dict):
-            compiled = _compile_json_schema(raw_js, raw_js, {})
-            _resolve_placeholders(compiled)
-            node = replace(compiled, target_cls=schema)
+            compiled = _compile_root_json_schema(raw_js)
+            node = _attach_pydantic_duck_metadata(compiled, schema)
             if isinstance(schema, type):
                 _CLASS_CACHE[schema] = node
             return node
