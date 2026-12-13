@@ -143,6 +143,8 @@ def synthesize_default(
 
 
 def _exact_literal_match(value: Any, literal_values: tuple[Any, ...]) -> tuple[bool, Any]:
+    if isinstance(value, enum.Enum):
+        value = value.value
     for cand in literal_values:
         if type(value) is bool or type(cand) is bool:
             if type(value) is bool and type(cand) is bool and value is cand:
@@ -197,7 +199,10 @@ def _matches_exactly(value: Any, node: SchemaNode, _depth: int = 0) -> bool:
                 if pnode is not None:
                     if not _matches_exactly(v, pnode, _depth + 1):
                         return False
-                elif addl is not None and not _matches_exactly(v, addl, _depth + 1):
+                elif addl is not None:
+                    if not _matches_exactly(v, addl, _depth + 1):
+                        return False
+                elif props:
                     return False
         return True
     if kind == "literal":
@@ -316,6 +321,10 @@ def _try_coerce_literal(value: Any, node: SchemaNode) -> tuple[bool, Any]:
             for member in node.target_cls:
                 if member.name.lower() == low:
                     return True, member.value
+        if node.literal_enum_map is not None:
+            for val_key, member in node.literal_enum_map.items():
+                if member.name.lower() == low:
+                    return True, val_key
     return False, value
 
 
@@ -458,6 +467,20 @@ def _score_object_variant(
 
     missing_req = sum(1 for rk in variant.required if rk not in norm_d)
     return (lit_matches, -lit_mismatches, prop_hits, type_ok, -missing_req)
+
+
+def _score_array_variant(items: list[Any], variant: SchemaNode) -> tuple[int, int]:
+    exact_c = 0
+    coercible_c = 0
+    prefix = variant.prefix_items
+    for idx, el in enumerate(items):
+        inode = prefix[idx] if idx < len(prefix) else variant.items
+        if inode is None or _matches_exactly(el, inode):
+            exact_c += 1
+            coercible_c += 1
+        elif _can_coerce_cleanly(el, inode):
+            coercible_c += 1
+    return (exact_c, coercible_c)
 
 
 def _inject_object_defaults(
@@ -619,7 +642,10 @@ def _heal_iterative(
             if list_cand is not None:
                 arr_vars = [v for v in node.variants if v.kind == "array"]
                 if arr_vars:
-                    work.append((False, list_cand, arr_vars[0], parent, key))
+                    best_arr = max(
+                        arr_vars, key=lambda av: _score_array_variant(list_cand, av)
+                    )
+                    work.append((False, list_cand, best_arr, parent, key))
                     continue
 
             ordered = sorted(node.variants, key=lambda v: _SCALAR_FIRST_PRIORITY.get(v.kind, 9))
@@ -834,7 +860,7 @@ def _heal_array(
         for j in range(start_prev, closed_n):
             raw_item = list.__getitem__(value, j)
             inode = prefix[j] if j < len(prefix) else node.items
-            prev_prefix.append(
+            healed_item = (
                 _heal_recursive(
                     raw_item,
                     inode,
@@ -849,6 +875,9 @@ def _heal_array(
                 )
                 if inode is not None
                 else raw_item
+            )
+            prev_prefix.append(
+                wrap_shared(healed_item, -1) if wrap_shared is not None else healed_item
             )
         out = prev_prefix.copy()
         for j in range(closed_n, len(value)):
@@ -1211,6 +1240,13 @@ def _hydrate_iterative(root_val: Any, root_node: SchemaNode) -> Any:
                     parent[key] = val
             continue
 
+        if node.literal_enum_map is not None:
+            if not isinstance(val, (dict, list, set)) and val in node.literal_enum_map:
+                parent[key] = node.literal_enum_map[val]
+            else:
+                parent[key] = val
+            continue
+
         if isinstance(cls, type) and dataclasses.is_dataclass(cls) and isinstance(val, dict):
             kw_holder: dict[str, Any] = {}
             work.append((True, kw_holder, node, parent, key))
@@ -1288,6 +1324,11 @@ def _hydrate_instance(value: Any, node: SchemaNode, depth: int = 0) -> Any:
             return cls(value)
         except Exception:
             return value
+
+    if node.literal_enum_map is not None:
+        if not isinstance(value, (dict, list, set)) and value in node.literal_enum_map:
+            return node.literal_enum_map[value]
+        return value
 
     if isinstance(cls, type) and dataclasses.is_dataclass(cls) and isinstance(value, dict):
         kwargs: dict[str, Any] = {}

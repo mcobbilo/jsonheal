@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterator
+import re
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any, SupportsIndex
 
@@ -96,27 +97,28 @@ _COMMENT_NONE = 0
 _COMMENT_LINE = 1
 _COMMENT_BLOCK = 2
 
+_NUM_CHARS_RE = re.compile(r"[0-9eE.+\-_]+")
+
 
 def _unshare_child(val: Any) -> Any:
     t = type(val)
-    if t is _CowDict and val._shared:
-        return _CowDict(val, src_id=val._src_id, shared=False)
-    if t is _CowList and val._shared:
-        return _CowList(val, src_id=val._src_id, shared=False)
+    if t is _CowDict:
+        if val._shared:
+            return _CowDict(val, src_id=val._src_id, shared=False)
+        if val._backup is not None:
+            return _CowDict(val._backup, src_id=val._src_id, shared=False)
+    elif t is _CowList:
+        if val._shared:
+            return _CowList(val, src_id=val._src_id, shared=False)
+        if val._backup is not None:
+            return _CowList(val._backup, src_id=val._src_id, shared=False)
     return val
 
 
 class _CowDict(dict[str, Any]):
-    """Clone-on-Read copy-on-write dict for O(1) multi-snapshot isolation.
+    """Clone-on-Read copy-on-write dict for O(1) multi-snapshot isolation."""
 
-    Closed off-spine subtrees are stored once with `_shared=True`. C-level readers
-    (`json.dumps`, `==`, `len`, key iteration) traverse the underlying C dict with
-    zero copying, while Python subscript/accessor lookups unshare along the accessed
-    path so mutating any earlier or later snapshot never aliases another snapshot
-    or internal parser state.
-    """
-
-    __slots__ = ("_shared", "_src_id")
+    __slots__ = ("_backup", "_cache", "_shared", "_src_id")
 
     def __init__(
         self,
@@ -124,24 +126,63 @@ class _CowDict(dict[str, Any]):
         *,
         src_id: int = 0,
         shared: bool = False,
+        cache: dict[int, Any] | None = None,
     ) -> None:
         super().__init__(data)
         self._src_id = src_id
         self._shared = shared
+        self._cache = cache
+        self._backup: dict[str, Any] | None = None
+
+    def _detach_shared(self) -> None:
+        self._backup = dict(super().items())
+        if self._cache is not None and self._src_id > 0:
+            self._cache.pop(self._src_id, None)
+            self._cache = None
+        self._shared = False
 
     def _unshare_all_children(self) -> None:
         for k, v in super().items():
             t = type(v)
-            if (t is _CowDict or t is _CowList) and v._shared:
-                super().__setitem__(k, t(v, src_id=v._src_id, shared=False))
+            if t is _CowDict or t is _CowList:
+                if v._shared:
+                    super().__setitem__(k, t(v, src_id=v._src_id, shared=False))
+                elif v._backup is not None:
+                    super().__setitem__(k, t(v._backup, src_id=v._src_id, shared=False))
 
     def __getitem__(self, key: str) -> Any:
         val = super().__getitem__(key)
         t = type(val)
-        if (t is _CowDict or t is _CowList) and val._shared:
-            val = t(val, src_id=val._src_id, shared=False)
-            super().__setitem__(key, val)
+        if t is _CowDict or t is _CowList:
+            if val._shared:
+                val = t(val, src_id=val._src_id, shared=False)
+                if not self._shared:
+                    super().__setitem__(key, val)
+            elif val._backup is not None:
+                val = t(val._backup, src_id=val._src_id, shared=False)
+                if not self._shared:
+                    super().__setitem__(key, val)
         return val
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        if self._shared:
+            self._detach_shared()
+        super().__setitem__(key, value)
+
+    def __delitem__(self, key: str) -> None:
+        if self._shared:
+            self._detach_shared()
+        super().__delitem__(key)
+
+    def clear(self) -> None:
+        if self._shared:
+            self._detach_shared()
+        super().clear()
+
+    def update(self, *args: Any, **kwargs: Any) -> None:
+        if self._shared:
+            self._detach_shared()
+        super().update(*args, **kwargs)
 
     def get(self, key: str, default: Any = None) -> Any:
         if key in self:
@@ -151,13 +192,19 @@ class _CowDict(dict[str, Any]):
     def setdefault(self, key: str, default: Any = None) -> Any:
         if key in self:
             return self[key]
+        if self._shared:
+            self._detach_shared()
         super().__setitem__(key, default)
         return default
 
     def pop(self, *args: Any) -> Any:
+        if self._shared:
+            self._detach_shared()
         return _unshare_child(super().pop(*args))
 
     def popitem(self) -> tuple[str, Any]:
+        if self._shared:
+            self._detach_shared()
         k, val = super().popitem()
         return k, _unshare_child(val)
 
@@ -182,7 +229,7 @@ class _CowDict(dict[str, Any]):
 class _CowList(list[Any]):
     """Clone-on-Read copy-on-write list for O(1) multi-snapshot isolation."""
 
-    __slots__ = ("_closed_len", "_shared", "_src_id")
+    __slots__ = ("_backup", "_cache", "_closed_len", "_shared", "_src_id")
 
     def __init__(
         self,
@@ -191,27 +238,111 @@ class _CowList(list[Any]):
         src_id: int = 0,
         shared: bool = False,
         closed_len: int = 0,
+        cache: dict[int, Any] | None = None,
     ) -> None:
-        super().__init__(data)
+        super().__init__(list.__iter__(data) if type(data) is _CowList else data)
         self._src_id = src_id
         self._shared = shared
         self._closed_len = closed_len
+        self._cache = cache
+        self._backup: list[Any] | None = None
+
+    def _detach_shared(self) -> None:
+        self._backup = list(super().__iter__())
+        if self._cache is not None and self._src_id > 0:
+            self._cache.pop(self._src_id, None)
+            self._cache = None
+        self._shared = False
 
     def __getitem__(self, index: SupportsIndex | slice) -> Any:
         if isinstance(index, slice):
             return [_unshare_child(x) for x in super().__getitem__(index)]
         val = super().__getitem__(index)
         t = type(val)
-        if (t is _CowDict or t is _CowList) and val._shared:
-            val = t(val, src_id=val._src_id, shared=False)
-            super().__setitem__(index, val)
+        if t is _CowDict or t is _CowList:
+            if val._shared:
+                val = t(val, src_id=val._src_id, shared=False)
+                if not self._shared:
+                    super().__setitem__(index, val)
+            elif val._backup is not None:
+                val = t(val._backup, src_id=val._src_id, shared=False)
+                if not self._shared:
+                    super().__setitem__(index, val)
         return val
+
+    def __setitem__(self, index: Any, value: Any) -> None:
+        if self._shared:
+            self._detach_shared()
+        super().__setitem__(index, value)
+
+    def __delitem__(self, index: Any) -> None:
+        if self._shared:
+            self._detach_shared()
+        super().__delitem__(index)
+
+    def append(self, value: Any) -> None:
+        if self._shared:
+            self._detach_shared()
+        super().append(value)
+
+    def extend(self, iterable: Any) -> None:
+        if self._shared:
+            self._detach_shared()
+        super().extend(iterable)
+
+    def insert(self, index: SupportsIndex, value: Any) -> None:
+        if self._shared:
+            self._detach_shared()
+        super().insert(index, value)
+
+    def remove(self, value: Any) -> None:
+        if self._shared:
+            self._detach_shared()
+        super().remove(value)
+
+    def clear(self) -> None:
+        if self._shared:
+            self._detach_shared()
+        super().clear()
+
+    def sort(self, *args: Any, **kwargs: Any) -> None:
+        if self._shared:
+            self._detach_shared()
+        super().sort(*args, **kwargs)
+
+    def reverse(self) -> None:
+        if self._shared:
+            self._detach_shared()
+        super().reverse()
+
+    def __iadd__(self, other: Iterable[Any]) -> _CowList:
+        if self._shared:
+            self._detach_shared()
+        super().__iadd__(other)
+        return self
+
+    def __imul__(self, other: SupportsIndex) -> _CowList:
+        if self._shared:
+            self._detach_shared()
+        super().__imul__(other)
+        return self
+
+    def __add__(self, other: list[Any]) -> list[Any]:
+        return [_unshare_child(x) for x in super().__iter__()] + list(other)
+
+    def __mul__(self, other: SupportsIndex) -> list[Any]:
+        return [_unshare_child(x) for x in super().__iter__()] * int(other)
+
+    def __rmul__(self, other: SupportsIndex) -> list[Any]:
+        return [_unshare_child(x) for x in super().__iter__()] * int(other)
 
     def __iter__(self) -> Iterator[Any]:
         for i in range(len(self)):
             yield self[i]
 
     def pop(self, index: SupportsIndex = -1) -> Any:
+        if self._shared:
+            self._detach_shared()
         return _unshare_child(super().pop(index))
 
     def copy(self) -> _CowList:
@@ -257,13 +388,13 @@ def _get_cow_snapshot(root: Any, cache: dict[int, Any]) -> Any:
                     k: (cache[id(v)] if type(v) in (dict, list) else v)
                     for k, v in cur.items()
                 }
-                cache[cid] = _CowDict(d_copy, src_id=cid, shared=True)
+                cache[cid] = _CowDict(d_copy, src_id=cid, shared=True, cache=cache)
             else:
                 l_copy = [
                     (cache[id(v)] if type(v) in (dict, list) else v)
                     for v in cur
                 ]
-                cache[cid] = _CowList(l_copy, src_id=cid, shared=True)
+                cache[cid] = _CowList(l_copy, src_id=cid, shared=True, cache=cache)
 
     return cache[rid]
 
@@ -304,7 +435,7 @@ def _wrap_shared_healed(root: Any, src_id: int) -> Any:
                     if isinstance(v, (dict, list)) and id(v) not in local_map:
                         post_stack.append((v, False))
         else:
-            tag_id = src_id if cur is root else 0
+            tag_id = src_id if (src_id > 0 and cur is root) else 0
             if isinstance(cur, dict):
                 d_copy = {
                     k: (local_map[id(v)] if isinstance(v, (dict, list)) else v)
@@ -328,6 +459,7 @@ class ContainerFrame:
     kind: int
     container: Any
     state: int
+    frame_id: int = 0
     is_tuple: bool = False
     pending_key: str | None = None
     pending_key_quoted: bool = False
@@ -607,9 +739,11 @@ class IncrementalParser:
         "_active_string",
         "_arr_depth",
         "_buf",
+        "_bw_num_ok",
         "_closed_snap_cache",
         "_comment_mode",
         "_in_fence",
+        "_next_frame_id",
         "_obj_depth",
         "_parsing_root_primitive",
         "_pending_bw",
@@ -617,6 +751,7 @@ class IncrementalParser:
         "_phase",
         "_pos",
         "_root",
+        "_root_epoch",
         "_root_hint",
         "_saved_candidate",
         "_saved_candidate_had_kv",
@@ -647,6 +782,8 @@ class IncrementalParser:
 
         # Active JSON state
         self._root: Any = _SENTINEL
+        self._root_epoch = 0
+        self._next_frame_id = 1
         self._stack: list[ContainerFrame] = []
         self._obj_depth = 0
         self._arr_depth = 0
@@ -655,6 +792,7 @@ class IncrementalParser:
         self._parsing_root_primitive = False
         self._closed_snap_cache: dict[int, Any] = {}
         self._waiting_bw = False
+        self._bw_num_ok = False
         self._pending_bw: list[str] = []
         self._pending_bw_len = 0
 
@@ -672,6 +810,8 @@ class IncrementalParser:
         self._saved_candidate_had_kv = False
         self._saved_primitive = _SENTINEL
         self._root = _SENTINEL
+        self._root_epoch = 0
+        self._next_frame_id = 1
         self._stack.clear()
         self._obj_depth = 0
         self._arr_depth = 0
@@ -680,6 +820,7 @@ class IncrementalParser:
         self._parsing_root_primitive = False
         self._closed_snap_cache.clear()
         self._waiting_bw = False
+        self._bw_num_ok = False
         self._pending_bw.clear()
         self._pending_bw_len = 0
 
@@ -753,6 +894,11 @@ class IncrementalParser:
 
         if self._waiting_bw:
             if not eof and chunk and BAREWORD_RE.fullmatch(chunk) is not None:
+                if self._bw_num_ok and (
+                    (len(self._buf) - self._pos) + self._pending_bw_len + len(chunk) > 64
+                    or _NUM_CHARS_RE.fullmatch(chunk) is None
+                ):
+                    self._bw_num_ok = False
                 self._pending_bw.append(chunk)
                 self._pending_bw_len += len(chunk)
                 return
@@ -761,12 +907,14 @@ class IncrementalParser:
                 self._pending_bw.clear()
                 self._pending_bw_len = 0
                 self._waiting_bw = False
+                self._bw_num_ok = False
                 base = "" if self._pos >= len(self._buf) else self._buf[self._pos :]
                 self._buf = base + bw_tail + chunk
                 self._pos = 0
                 chunk = ""
             else:
                 self._waiting_bw = False
+                self._bw_num_ok = False
 
         if chunk:
             if self._pos >= len(self._buf):
@@ -918,7 +1066,7 @@ class IncrementalParser:
 
                 l_out = _CowList(
                     frame.snap_mirror,
-                    src_id=-id(frame),
+                    src_id=-frame.frame_id,
                     shared=False,
                     closed_len=closed_len,
                 )
@@ -967,9 +1115,8 @@ class IncrementalParser:
         elif self._stack and self._comment_mode == _COMMENT_NONE and self._pos < len(self._buf):
             top = self._stack[-1]
             if top.state in (_OBJ_EXPECT_VALUE, _ARR_EXPECT_VALUE_OR_END):
-                c0 = self._buf[self._pos]
                 total_rem = (len(self._buf) - self._pos) + self._pending_bw_len
-                if c0 in "0123456789+-." or total_rem <= 12:
+                if self._bw_num_ok or total_rem <= 12:
                     if self._pending_bw:
                         self._buf = self._buf[self._pos :] + "".join(self._pending_bw)
                         self._pending_bw.clear()
@@ -1000,12 +1147,16 @@ class IncrementalParser:
         return True, self._root
 
     def _begin_container(self, ch: str, *, speculative: bool) -> None:
+        fid = self._next_frame_id
+        self._next_frame_id = fid + 1
+        self._root_epoch += 1
         if ch == "{":
             container: Any = {}
             frame = ContainerFrame(
                 kind=_KIND_OBJECT,
                 container=container,
                 state=_OBJ_EXPECT_KEY_OR_END,
+                frame_id=fid,
             )
         else:
             container = []
@@ -1013,6 +1164,7 @@ class IncrementalParser:
                 kind=_KIND_ARRAY,
                 container=container,
                 state=_ARR_EXPECT_VALUE_OR_END,
+                frame_id=fid,
             )
         self._root = container
         self._stack = [frame]
@@ -1342,12 +1494,15 @@ class IncrementalParser:
             top.state = _ARR_AFTER_VALUE
 
     def _open_nested(self, ch: str) -> None:
+        fid = self._next_frame_id
+        self._next_frame_id = fid + 1
         if ch == "{":
             child: Any = {}
             new_frame = ContainerFrame(
                 kind=_KIND_OBJECT,
                 container=child,
                 state=_OBJ_EXPECT_KEY_OR_END,
+                frame_id=fid,
             )
             self._attach_value(child, strong=True)
             self._stack.append(new_frame)
@@ -1359,6 +1514,7 @@ class IncrementalParser:
                 kind=_KIND_ARRAY,
                 container=child,
                 state=_ARR_EXPECT_VALUE_OR_END,
+                frame_id=fid,
                 is_tuple=is_tup,
             )
             self._attach_value(child, strong=True)
@@ -1563,6 +1719,7 @@ class IncrementalParser:
                     if m_bw.end() >= n and not eof:
                         self._pos = pos
                         self._waiting_bw = True
+                        self._bw_num_ok = False
                         return False
                     at_eof = eof and m_bw.end() >= n
                     val = _resolve_root_bareword(m_bw.group(0), at_true_eof=at_eof)
@@ -1691,6 +1848,7 @@ class IncrementalParser:
                     if m_key.end() >= n and not eof:
                         self._pos = pos
                         self._waiting_bw = True
+                        self._bw_num_ok = False
                         return False
                     top.pending_key = m_key.group(0)
                     top.pending_key_quoted = False
@@ -1829,6 +1987,12 @@ class IncrementalParser:
                 if tok is None:
                     self._pos = pos
                     self._waiting_bw = pure_bw
+                    self._bw_num_ok = (
+                        pure_bw
+                        and (n - pos) <= 64
+                        and buf[pos] in "0123456789+-."
+                        and _NUM_CHARS_RE.fullmatch(buf, pos) is not None
+                    )
                     return False
                 if tok:
                     val, is_typed = _resolve_bareword(tok, allow_eof_prefix=True)
@@ -1917,6 +2081,12 @@ class IncrementalParser:
                 if tok is None:
                     self._pos = pos
                     self._waiting_bw = pure_bw
+                    self._bw_num_ok = (
+                        pure_bw
+                        and (n - pos) <= 64
+                        and buf[pos] in "0123456789+-."
+                        and _NUM_CHARS_RE.fullmatch(buf, pos) is not None
+                    )
                     return False
                 if tok:
                     val, _ = _resolve_bareword(tok, allow_eof_prefix=True)
@@ -1974,6 +2144,7 @@ class StreamRepairer:
         "_factory_memo",
         "_fill_defaults",
         "_heal_memo",
+        "_last_epoch",
         "_normalize_keys",
         "_parser",
         "_raw_chunks",
@@ -2015,6 +2186,7 @@ class StreamRepairer:
         self._raw_chunks: list[str] = []
         self._heal_memo: dict[tuple[int, int], Any] = {}
         self._factory_memo: dict[int, Any] = {}
+        self._last_epoch = -1
 
     @property
     def buffer(self) -> str:
@@ -2037,6 +2209,11 @@ class StreamRepairer:
             return None
         if self._compiled_schema is not None:
             from .coercer import heal_value
+
+            if self._parser._root_epoch != self._last_epoch:
+                self._heal_memo.clear()
+                self._factory_memo.clear()
+                self._last_epoch = self._parser._root_epoch
 
             healed = heal_value(
                 snap,
@@ -2089,4 +2266,5 @@ class StreamRepairer:
         self._raw_chunks.clear()
         self._heal_memo.clear()
         self._factory_memo.clear()
+        self._last_epoch = -1
         self._parser.reset()

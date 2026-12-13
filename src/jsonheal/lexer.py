@@ -46,6 +46,7 @@ QUOTE_NEED_MORE = 2
 QUOTE_NEED_WS = 3
 QUOTE_NEED_LINE_COMMENT = 4
 QUOTE_NEED_BLOCK_COMMENT = 5
+QUOTE_NEED_BLOCK_COMMENT_STAR = 6
 
 SCAN_CLOSED = 0
 SCAN_PAUSED = 1
@@ -54,6 +55,7 @@ WAIT_NONE = 0
 WAIT_WS = 1
 WAIT_LINE_COMMENT = 2
 WAIT_BLOCK_COMMENT = 3
+WAIT_BLOCK_COMMENT_STAR = 4
 
 _SCAN_NEED_MORE = -1
 _SCAN_TRUNCATED_EOF = -2
@@ -128,7 +130,10 @@ def _skip_ws_and_comments(buf: str, idx: int, eof: bool) -> tuple[int, bool, int
                 end_c = buf.find("*/", idx + 2)
                 if end_c == -1:
                     if not eof:
-                        return idx, saw_nl, WAIT_BLOCK_COMMENT
+                        has_star = n > idx + 2 and buf[-1] == "*"
+                        return idx, saw_nl, (
+                            WAIT_BLOCK_COMMENT_STAR if has_star else WAIT_BLOCK_COMMENT
+                        )
                     return n, saw_nl, WAIT_NONE
                 if not saw_nl and ("\n" in buf[idx + 2 : end_c] or "\r" in buf[idx + 2 : end_c]):
                     saw_nl = True
@@ -210,7 +215,7 @@ def _looks_like_next_object_key(
         if wait_reason:
             return (
                 QUOTE_NEED_MORE + wait_reason
-                if wait_reason in (WAIT_LINE_COMMENT, WAIT_BLOCK_COMMENT)
+                if wait_reason >= WAIT_LINE_COMMENT
                 else QUOTE_NEED_MORE
             )
         if after >= n:
@@ -227,7 +232,7 @@ def _looks_like_next_object_key(
         if wait_reason:
             return (
                 QUOTE_NEED_MORE + wait_reason
-                if wait_reason in (WAIT_LINE_COMMENT, WAIT_BLOCK_COMMENT)
+                if wait_reason >= WAIT_LINE_COMMENT
                 else QUOTE_NEED_MORE
             )
         if after >= n:
@@ -292,7 +297,7 @@ def check_closing_quote(
     if wait_reason:
         return (
             QUOTE_NEED_MORE + wait_reason
-            if wait_reason in (WAIT_LINE_COMMENT, WAIT_BLOCK_COMMENT)
+            if wait_reason >= WAIT_LINE_COMMENT
             else QUOTE_NEED_MORE
         )
     if nxt >= n:
@@ -324,7 +329,7 @@ def check_closing_quote(
                     if wr2:
                         return (
                             QUOTE_NEED_MORE + wr2
-                            if wr2 in (WAIT_LINE_COMMENT, WAIT_BLOCK_COMMENT)
+                            if wr2 >= WAIT_LINE_COMMENT
                             else QUOTE_NEED_MORE
                         )
                     if after >= n:
@@ -348,7 +353,7 @@ def check_closing_quote(
             if wr2:
                 return (
                     QUOTE_NEED_MORE + wr2
-                    if wr2 in (WAIT_LINE_COMMENT, WAIT_BLOCK_COMMENT)
+                    if wr2 >= WAIT_LINE_COMMENT
                     else QUOTE_NEED_MORE
                 )
             if after >= n:
@@ -373,7 +378,7 @@ def check_closing_quote(
         if wr2:
             return (
                 QUOTE_NEED_MORE + wr2
-                if wr2 in (WAIT_LINE_COMMENT, WAIT_BLOCK_COMMENT)
+                if wr2 >= WAIT_LINE_COMMENT
                 else QUOTE_NEED_MORE
             )
         if after >= n:
@@ -408,7 +413,7 @@ def _check_closing_single_quote(
     if wait_reason:
         return (
             QUOTE_NEED_MORE + wait_reason
-            if wait_reason in (WAIT_LINE_COMMENT, WAIT_BLOCK_COMMENT)
+            if wait_reason >= WAIT_LINE_COMMENT
             else QUOTE_NEED_MORE
         )
     if nxt >= n:
@@ -574,11 +579,12 @@ def scan_string_step(
                 eof,
             )
             if decision >= QUOTE_NEED_MORE:
-                wait_mode = decision - QUOTE_NEED_MORE
-                state.waiting_mode = wait_mode
-                if wait_mode == WAIT_BLOCK_COMMENT:
-                    state.pending_star = not buf.endswith("/*") and buf.endswith("*")
+                raw_wait = decision - QUOTE_NEED_MORE
+                if raw_wait == WAIT_BLOCK_COMMENT_STAR:
+                    state.waiting_mode = WAIT_BLOCK_COMMENT
+                    state.pending_star = True
                 else:
+                    state.waiting_mode = raw_wait
                     state.pending_star = False
                 return SCAN_PAUSED, pos
             if decision == QUOTE_INTERIOR:

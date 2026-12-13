@@ -43,9 +43,11 @@ class SchemaNode:
     forbid_extra: bool = False
     prefix_items: tuple[SchemaNode, ...] = ()
     container_cls: type[Any] | None = None
+    literal_enum_map: dict[Any, enum.Enum] | None = None
     extra_key_aliases: dict[str, str] | None = None
     key_alias_map: dict[str, str] | None = None
     _placeholder_src: SchemaNode | None = None
+    _all_of_sources: tuple[SchemaNode, ...] = ()
 
 
 def _copy_node_into(src: SchemaNode, dst: SchemaNode) -> None:
@@ -65,8 +67,10 @@ def _copy_node_into(src: SchemaNode, dst: SchemaNode) -> None:
     dst.forbid_extra = src.forbid_extra
     dst.prefix_items = src.prefix_items
     dst.container_cls = src.container_cls
+    dst.literal_enum_map = src.literal_enum_map
     dst.extra_key_aliases = src.extra_key_aliases
     dst.key_alias_map = src.key_alias_map
+    dst._all_of_sources = src._all_of_sources
     dst._placeholder_src = None
 
 
@@ -106,12 +110,44 @@ def _resolve_placeholders(root: SchemaNode) -> None:
                 cur.prefix_items = src.prefix_items
             if cur.container_cls is None:
                 cur.container_cls = src.container_cls
+            if cur.literal_enum_map is None:
+                cur.literal_enum_map = src.literal_enum_map
             if cur.extra_key_aliases is None:
                 cur.extra_key_aliases = src.extra_key_aliases
             cur.key_alias_map = src.key_alias_map
             cur._placeholder_src = None
         elif src is cur:
             cur._placeholder_src = None
+
+        if cur._all_of_sources:
+            merged_props: dict[str, SchemaNode] = {}
+            merged_req: set[str] = set()
+            merged_kind = cur.kind
+            merged_addl = cur.additional_properties
+            merged_forbid = cur.forbid_extra
+            for sn in cur._all_of_sources:
+                real_sn = sn
+                while (
+                    real_sn._placeholder_src is not None
+                    and real_sn._placeholder_src is not real_sn
+                ):
+                    real_sn = real_sn._placeholder_src
+                if real_sn.kind != "any":
+                    merged_kind = real_sn.kind
+                merged_props.update(real_sn.properties)
+                merged_req.update(real_sn.required)
+                if real_sn.additional_properties is not None:
+                    merged_addl = real_sn.additional_properties
+                if real_sn.forbid_extra:
+                    merged_forbid = True
+            if merged_props or merged_req:
+                merged_kind = "object"
+            cur.kind = merged_kind
+            cur.properties = merged_props
+            cur.required = merged_req
+            cur.additional_properties = merged_addl
+            cur.forbid_extra = merged_forbid
+            cur._all_of_sources = ()
 
         for prop in cur.properties.values():
             if id(prop) not in visited:
@@ -149,6 +185,7 @@ def _compile_json_schema(
     schema: dict[str, Any],
     root: dict[str, Any],
     ref_cache: dict[str, SchemaNode],
+    model_registry: dict[str, Any] | None = None,
 ) -> SchemaNode:
     """Compile a JSON Schema dictionary with local $ref resolution and cycle protection."""
     if "$ref" in schema and isinstance(schema["$ref"], str):
@@ -161,7 +198,20 @@ def _compile_json_schema(
             ref_cache[ref] = placeholder
             target_dict = _resolve_json_pointer(root, ref)
             if target_dict is not None:
-                compiled_target = _compile_json_schema(target_dict, root, ref_cache)
+                compiled_target = _compile_json_schema(
+                    target_dict, root, ref_cache, model_registry
+                )
+                if model_registry is not None and (
+                    ref.startswith("#/$defs/") or ref.startswith("#/definitions/")
+                ):
+                    def_name = ref.rsplit("/", 1)[-1]
+                    sub_cls = model_registry.get(def_name)
+                    if sub_cls is not None and compiled_target.properties:
+                        aliases = _extract_field_alias_pairs(
+                            sub_cls, compiled_target.properties
+                        )
+                        if aliases:
+                            compiled_target.extra_key_aliases = aliases
                 _copy_node_into(compiled_target, placeholder)
             else:
                 placeholder._placeholder_src = None
@@ -187,14 +237,23 @@ def _compile_json_schema(
             nullable=(None in vals),
         )
     elif "allOf" in schema and isinstance(schema["allOf"], list):
-        merged_props: dict[str, SchemaNode] = {}
-        merged_req: set[str] = set()
-        merged_kind = "any"
-        merged_addl: SchemaNode | None = None
-        merged_forbid = False
-        for sub in schema["allOf"]:
-            if isinstance(sub, dict):
-                sub_node = _compile_json_schema(sub, root, ref_cache)
+        sub_nodes = [
+            _compile_json_schema(sub, root, ref_cache, model_registry)
+            for sub in schema["allOf"]
+            if isinstance(sub, dict)
+        ]
+        if len(sub_nodes) == 1:
+            node = replace(sub_nodes[0])
+        else:
+            merged_props: dict[str, SchemaNode] = {}
+            merged_req: set[str] = set()
+            merged_kind = "any"
+            merged_addl: SchemaNode | None = None
+            merged_forbid = False
+            has_pending = False
+            for sub_node in sub_nodes:
+                if sub_node._placeholder_src is not None:
+                    has_pending = True
                 if sub_node.kind != "any":
                     merged_kind = sub_node.kind
                 merged_props.update(sub_node.properties)
@@ -203,15 +262,16 @@ def _compile_json_schema(
                     merged_addl = sub_node.additional_properties
                 if sub_node.forbid_extra:
                     merged_forbid = True
-        if merged_props or merged_req:
-            merged_kind = "object"
-        node = SchemaNode(
-            kind=merged_kind,
-            properties=merged_props,
-            required=merged_req,
-            additional_properties=merged_addl,
-            forbid_extra=merged_forbid,
-        )
+            if merged_props or merged_req:
+                merged_kind = "object"
+            node = SchemaNode(
+                kind=merged_kind,
+                properties=merged_props,
+                required=merged_req,
+                additional_properties=merged_addl,
+                forbid_extra=merged_forbid,
+                _all_of_sources=tuple(sub_nodes) if has_pending else (),
+            )
     elif "anyOf" in schema or "oneOf" in schema:
         raw_variants = schema.get("anyOf") or schema.get("oneOf")
         if isinstance(raw_variants, list):
@@ -219,7 +279,7 @@ def _compile_json_schema(
             nullable = False
             for var in raw_variants:
                 if isinstance(var, dict):
-                    vn = _compile_json_schema(var, root, ref_cache)
+                    vn = _compile_json_schema(var, root, ref_cache, model_registry)
                     if vn.kind == "null":
                         nullable = True
                     else:
@@ -247,14 +307,16 @@ def _compile_json_schema(
             if len(non_null) == 1:
                 sub_schema = dict(schema)
                 sub_schema["type"] = non_null[0]
-                compiled = _compile_json_schema(sub_schema, root, ref_cache)
+                compiled = _compile_json_schema(sub_schema, root, ref_cache, model_registry)
                 node = replace(compiled, nullable=nullable)
             elif len(non_null) > 1:
                 variants: list[SchemaNode] = []
                 for t in non_null:
                     sub_schema = dict(schema)
                     sub_schema["type"] = t
-                    variants.append(_compile_json_schema(sub_schema, root, ref_cache))
+                    variants.append(
+                        _compile_json_schema(sub_schema, root, ref_cache, model_registry)
+                    )
                 node = SchemaNode(kind="union", variants=variants, nullable=nullable)
             else:
                 node = SchemaNode(kind="null", nullable=True)
@@ -271,12 +333,14 @@ def _compile_json_schema(
                 if isinstance(raw_props, dict):
                     for k, v in raw_props.items():
                         if isinstance(v, dict):
-                            props[str(k)] = _compile_json_schema(v, root, ref_cache)
+                            props[str(k)] = _compile_json_schema(
+                                v, root, ref_cache, model_registry
+                            )
                 raw_req = schema.get("required")
                 req_set = {str(x) for x in raw_req} if isinstance(raw_req, list) else set()
                 addl = schema.get("additionalProperties")
                 addl_node = (
-                    _compile_json_schema(addl, root, ref_cache)
+                    _compile_json_schema(addl, root, ref_cache, model_registry)
                     if isinstance(addl, dict)
                     else None
                 )
@@ -290,7 +354,7 @@ def _compile_json_schema(
             elif kind == "array":
                 items_raw = schema.get("items")
                 items_node = (
-                    _compile_json_schema(items_raw, root, ref_cache)
+                    _compile_json_schema(items_raw, root, ref_cache, model_registry)
                     if isinstance(items_raw, dict)
                     else None
                 )
@@ -298,7 +362,7 @@ def _compile_json_schema(
                 prefix_nodes: tuple[SchemaNode, ...] = ()
                 if isinstance(prefix_raw, list):
                     prefix_nodes = tuple(
-                        _compile_json_schema(p, root, ref_cache)
+                        _compile_json_schema(p, root, ref_cache, model_registry)
                         for p in prefix_raw
                         if isinstance(p, dict)
                     )
@@ -468,7 +532,8 @@ def _compile_type(tp: Any, seen: dict[type[Any], SchemaNode]) -> SchemaNode:
         if hasattr(tp, "model_json_schema") and callable(tp.model_json_schema):
             raw_js = tp.model_json_schema()
             if isinstance(raw_js, dict):
-                compiled = _compile_root_json_schema(raw_js)
+                registry = _collect_duck_models(tp)
+                compiled = _compile_root_json_schema(raw_js, registry)
                 node = _attach_pydantic_duck_metadata(compiled, tp)
                 _CLASS_CACHE[tp] = node
                 return node
@@ -498,10 +563,19 @@ def _compile_type(tp: Any, seen: dict[type[Any], SchemaNode]) -> SchemaNode:
         )
 
     if origin is Literal:
+        norm_vals: list[Any] = []
+        enum_map: dict[Any, enum.Enum] = {}
+        for arg in args:
+            if isinstance(arg, enum.Enum):
+                norm_vals.append(arg.value)
+                enum_map[arg.value] = arg
+            else:
+                norm_vals.append(arg)
         return SchemaNode(
             kind="literal",
-            literal_values=args,
-            nullable=(None in args),
+            literal_values=tuple(norm_vals),
+            nullable=(None in norm_vals),
+            literal_enum_map=enum_map or None,
         )
 
     if origin in (list, set, frozenset):
@@ -531,12 +605,61 @@ def _compile_type(tp: Any, seen: dict[type[Any], SchemaNode]) -> SchemaNode:
     return SchemaNode(kind="any")
 
 
-def _compile_root_json_schema(raw_js: dict[str, Any]) -> SchemaNode:
+def _extract_field_alias_pairs(
+    schema_cls: Any,
+    props: dict[str, SchemaNode],
+) -> dict[str, str] | None:
+    model_fields = getattr(schema_cls, "model_fields", None)
+    if not isinstance(model_fields, dict) or not props:
+        return None
+    alias_pairs: dict[str, str] = {}
+    for fname, finfo in model_fields.items():
+        if not isinstance(fname, str):
+            continue
+        alias = getattr(finfo, "alias", None)
+        if isinstance(alias, str) and alias in props and fname != alias:
+            canon = fname.replace("_", "").replace("-", "").lower()
+            if canon:
+                alias_pairs[canon] = alias
+    return alias_pairs or None
+
+
+def _collect_duck_models(root_cls: Any) -> dict[str, Any]:
+    """Discover reachable duck-typed Pydantic model classes for $defs alias attachment."""
+    registry: dict[str, Any] = {}
+    visited: set[int] = set()
+    stack: list[Any] = [root_cls]
+    while stack:
+        cur = stack.pop()
+        cid = id(cur)
+        if cid in visited:
+            continue
+        visited.add(cid)
+        mfields = getattr(cur, "model_fields", None)
+        if isinstance(mfields, dict):
+            cname = getattr(cur, "__name__", None)
+            if isinstance(cname, str) and cname:
+                registry[cname] = cur
+            hints = _safe_type_hints(cur) if isinstance(cur, type) else {}
+            for fname, finfo in mfields.items():
+                ann = hints.get(fname, getattr(finfo, "annotation", None))
+                if ann is not None and id(ann) not in visited:
+                    stack.append(ann)
+        for sub_arg in get_args(cur):
+            if id(sub_arg) not in visited:
+                stack.append(sub_arg)
+    return registry
+
+
+def _compile_root_json_schema(
+    raw_js: dict[str, Any],
+    model_registry: dict[str, Any] | None = None,
+) -> SchemaNode:
     """Compile a root JSON Schema dict with support for self-root '#' $ref pointers."""
     root_ph = SchemaNode(kind="any")
     root_ph._placeholder_src = root_ph
     ref_cache: dict[str, SchemaNode] = {"#": root_ph}
-    compiled = _compile_json_schema(raw_js, raw_js, ref_cache)
+    compiled = _compile_json_schema(raw_js, raw_js, ref_cache, model_registry)
     _copy_node_into(compiled, root_ph)
     _resolve_placeholders(root_ph)
     return root_ph
@@ -544,20 +667,7 @@ def _compile_root_json_schema(raw_js: dict[str, Any]) -> SchemaNode:
 
 def _attach_pydantic_duck_metadata(compiled: SchemaNode, schema_cls: Any) -> SchemaNode:
     """Attach target_cls and any duck-typed model_fields alias mappings (zero pydantic import)."""
-    extra_aliases: dict[str, str] | None = None
-    model_fields = getattr(schema_cls, "model_fields", None)
-    if isinstance(model_fields, dict) and compiled.properties:
-        alias_pairs: dict[str, str] = {}
-        for fname, finfo in model_fields.items():
-            if not isinstance(fname, str):
-                continue
-            alias = getattr(finfo, "alias", None)
-            if isinstance(alias, str) and alias in compiled.properties and fname != alias:
-                canon = fname.replace("_", "").replace("-", "").lower()
-                if canon:
-                    alias_pairs[canon] = alias
-        if alias_pairs:
-            extra_aliases = alias_pairs
+    extra_aliases = _extract_field_alias_pairs(schema_cls, compiled.properties)
     return replace(compiled, target_cls=schema_cls, extra_key_aliases=extra_aliases)
 
 
@@ -574,7 +684,8 @@ def compile_schema(schema: Any) -> SchemaNode:
             return _CLASS_CACHE[schema]
         raw_js = schema.model_json_schema()
         if isinstance(raw_js, dict):
-            compiled = _compile_root_json_schema(raw_js)
+            registry = _collect_duck_models(schema)
+            compiled = _compile_root_json_schema(raw_js, registry)
             node = _attach_pydantic_duck_metadata(compiled, schema)
             if isinstance(schema, type):
                 _CLASS_CACHE[schema] = node
