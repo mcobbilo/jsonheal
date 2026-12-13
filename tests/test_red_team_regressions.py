@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from jsonheal import StreamRepairer, repair, repair_to_json
+from jsonheal import RepairError, StreamRepairer, repair, repair_to_json
 
 
 class PlainColor(enum.Enum):
@@ -210,8 +210,11 @@ def test_h2_deep_recursive_ref_schema_no_recursion_error() -> None:
 
 
 def test_h2_dataclass_return_instance_with_fill_defaults_false() -> None:
-    inst = repair("{}", schema=RequiredPair, fill_defaults=False, return_instance=True)
-    assert inst == RequiredPair(a=0, b="")
+    with pytest.raises(RepairError):
+        repair("{}", schema=RequiredPair, fill_defaults=False, return_instance=True)
+    assert repair("{}", schema=RequiredPair, fill_defaults=True, return_instance=True) == (
+        RequiredPair(a=0, b="")
+    )
 
 
 def test_h2_plain_enum_dataclass_default_serializable() -> None:

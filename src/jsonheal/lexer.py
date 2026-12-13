@@ -72,6 +72,8 @@ class StringScannerState:
     waiting_mode: int = 0
     pending_ws: list[str] = field(default_factory=list)
     pending_star: bool = False
+    cached_comment_end: int = -1
+    cached_comment_nl_pos: int = -1
 
     def current_text(self) -> str:
         """Return the decoded string accumulated so far."""
@@ -89,7 +91,12 @@ def _skip_horiz_ws(buf: str, idx: int) -> int:
     return m.end() if m is not None else idx
 
 
-def _skip_ws_and_comments(buf: str, idx: int, eof: bool) -> tuple[int, bool, int]:
+def _skip_ws_and_comments(
+    buf: str,
+    idx: int,
+    eof: bool,
+    state: StringScannerState | None = None,
+) -> tuple[int, bool, int]:
     """Skip whitespace and comments.
 
     Returns (new_idx, saw_newline, wait_reason) where wait_reason is:
@@ -127,16 +134,41 @@ def _skip_ws_and_comments(buf: str, idx: int, eof: bool) -> tuple[int, bool, int
                 idx = nl + 1
                 continue
             if nxt_ch == "*":
-                end_c = buf.find("*/", idx + 2)
+                search_from = idx + 2
+                if state is not None:
+                    ce = state.cached_comment_end
+                    if ce == -2:
+                        end_c = -1
+                    elif ce >= search_from:
+                        end_c = ce
+                        if not saw_nl and state.cached_comment_nl_pos >= search_from:
+                            saw_nl = True
+                    else:
+                        end_c = buf.find("*/", search_from)
+                        if end_c == -1:
+                            state.cached_comment_end = -2
+                            state.cached_comment_nl_pos = -1
+                        else:
+                            state.cached_comment_end = end_c
+                            nl1 = buf.rfind("\n", search_from, end_c)
+                            nl2 = buf.rfind("\r", search_from, end_c)
+                            last_nl = nl1 if nl1 > nl2 else nl2
+                            state.cached_comment_nl_pos = last_nl
+                            if not saw_nl and last_nl >= search_from:
+                                saw_nl = True
+                else:
+                    end_c = buf.find("*/", search_from)
+                    if end_c != -1 and not saw_nl and (
+                        "\n" in buf[search_from:end_c] or "\r" in buf[search_from:end_c]
+                    ):
+                        saw_nl = True
                 if end_c == -1:
                     if not eof:
-                        has_star = n > idx + 2 and buf[-1] == "*"
+                        has_star = n > search_from and buf[-1] == "*"
                         return idx, saw_nl, (
                             WAIT_BLOCK_COMMENT_STAR if has_star else WAIT_BLOCK_COMMENT
                         )
                     return n, saw_nl, WAIT_NONE
-                if not saw_nl and ("\n" in buf[idx + 2 : end_c] or "\r" in buf[idx + 2 : end_c]):
-                    saw_nl = True
                 idx = end_c + 2
                 continue
         break
@@ -270,11 +302,12 @@ def check_closing_quote(
     stack_has_arr: bool,
     stack_has_tuple: bool,
     eof: bool,
+    state: StringScannerState | None = None,
 ) -> int:
     """Determine whether an unescaped quote at buf[pos] closes the active string."""
     if quote_char == "'":
         return _check_closing_single_quote(
-            buf, pos, context, stack_has_obj, stack_has_arr, stack_has_tuple, eof
+            buf, pos, context, stack_has_obj, stack_has_arr, stack_has_tuple, eof, state
         )
 
     if context == CTX_ROOT_PRIMITIVE:
@@ -293,7 +326,7 @@ def check_closing_quote(
         ):
             return QUOTE_CLOSE
 
-    nxt, saw_nl, wait_reason = _skip_ws_and_comments(buf, pos + 1, eof)
+    nxt, saw_nl, wait_reason = _skip_ws_and_comments(buf, pos + 1, eof, state)
     if wait_reason:
         return (
             QUOTE_NEED_MORE + wait_reason
@@ -399,6 +432,7 @@ def _check_closing_single_quote(
     stack_has_arr: bool,
     stack_has_tuple: bool,
     eof: bool,
+    state: StringScannerState | None = None,
 ) -> int:
     """Handle single-quoted strings, avoiding false closes on apostrophes like don't."""
     n = len(buf)
@@ -409,7 +443,7 @@ def _check_closing_single_quote(
     if context == CTX_ROOT_PRIMITIVE:
         return QUOTE_CLOSE
 
-    nxt, saw_nl, wait_reason = _skip_ws_and_comments(buf, pos + 1, eof)
+    nxt, saw_nl, wait_reason = _skip_ws_and_comments(buf, pos + 1, eof, state)
     if wait_reason:
         return (
             QUOTE_NEED_MORE + wait_reason
@@ -577,6 +611,7 @@ def scan_string_step(
                 stack_has_arr,
                 stack_has_tuple,
                 eof,
+                state,
             )
             if decision >= QUOTE_NEED_MORE:
                 raw_wait = decision - QUOTE_NEED_MORE

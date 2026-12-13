@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import builtins
 import dataclasses
 import enum
+import sys
 import types
 import typing
 import weakref
@@ -77,6 +79,7 @@ def _copy_node_into(src: SchemaNode, dst: SchemaNode) -> None:
 def _resolve_placeholders(root: SchemaNode) -> None:
     """Propagate populated recursive definitions into any derived replace() wrappers."""
     visited: set[int] = set()
+    all_nodes: list[SchemaNode] = []
     stack: list[SchemaNode] = [root]
     while stack:
         cur = stack.pop()
@@ -84,6 +87,7 @@ def _resolve_placeholders(root: SchemaNode) -> None:
         if cid in visited:
             continue
         visited.add(cid)
+        all_nodes.append(cur)
 
         src = cur._placeholder_src
         if src is not None and src is not cur:
@@ -162,6 +166,54 @@ def _resolve_placeholders(root: SchemaNode) -> None:
         for p_item in cur.prefix_items:
             if id(p_item) not in visited:
                 stack.append(p_item)
+
+    # Flatten unguarded union -> union edges and break direct self-referential union cycles.
+    for u in all_nodes:
+        if u.kind != "union":
+            continue
+        seen_unions: set[int] = {id(u)}
+        flat_variants: list[SchemaNode] = []
+        seen_leaves: set[int] = set()
+        u_stack: list[SchemaNode] = list(reversed(u.variants))
+        nullable = u.nullable
+        while u_stack:
+            cand = u_stack.pop()
+            if cand.kind == "union":
+                if cand.nullable:
+                    nullable = True
+                cand_id = id(cand)
+                if cand_id in seen_unions:
+                    continue
+                seen_unions.add(cand_id)
+                for sub_v in reversed(cand.variants):
+                    u_stack.append(sub_v)
+            elif cand.kind == "null":
+                nullable = True
+            else:
+                if cand.nullable:
+                    nullable = True
+                leaf_id = id(cand)
+                if leaf_id not in seen_leaves:
+                    seen_leaves.add(leaf_id)
+                    flat_variants.append(cand)
+        if not flat_variants:
+            u.kind = "null" if nullable else "any"
+            u.variants = []
+            u.nullable = True
+        elif len(flat_variants) == 1:
+            keep_def = u.has_default
+            def_val = u.default_value
+            def_fac = u.default_factory
+            _copy_node_into(flat_variants[0], u)
+            u.nullable = u.nullable or nullable
+            if keep_def:
+                u.has_default = True
+                u.default_value = def_val
+            if def_fac is not None and u.default_factory is None:
+                u.default_factory = def_fac
+        else:
+            u.variants = flat_variants
+            u.nullable = nullable
 
 
 def _resolve_json_pointer(root: dict[str, Any], ref: str) -> dict[str, Any] | None:
@@ -425,11 +477,42 @@ def _safe_type_hints(cls: Any) -> dict[str, Any]:
         try:
             return typing.get_type_hints(cls, localns=vars(typing), include_extras=True)
         except Exception:
-            ann = getattr(cls, "__annotations__", None)
-            return dict(ann) if isinstance(ann, dict) else {}
+            pass
     except Exception:
-        ann = getattr(cls, "__annotations__", None)
-        return dict(ann) if isinstance(ann, dict) else {}
+        pass
+
+    # Per-field fallback so a single TYPE_CHECKING-only symbol never downgrades sibling fields.
+    globalns: dict[str, Any] = {}
+    globalns.update(vars(builtins))
+    globalns.update(vars(typing))
+    localns: dict[str, Any] = {}
+    merged_ann: dict[str, Any] = {}
+
+    mro = getattr(cls, "__mro__", None)
+    bases: tuple[Any, ...] = tuple(reversed(mro)) if isinstance(mro, tuple) else (cls,)
+    for base in bases:
+        bname = getattr(base, "__name__", None)
+        if isinstance(bname, str) and bname:
+            localns[bname] = base
+        mod_name = getattr(base, "__module__", None)
+        if isinstance(mod_name, str):
+            mod = sys.modules.get(mod_name)
+            if mod is not None:
+                globalns.update(vars(mod))
+        raw_b_ann = getattr(base, "__annotations__", None)
+        if isinstance(raw_b_ann, dict):
+            merged_ann.update(raw_b_ann)
+
+    resolved: dict[str, Any] = {}
+    for fname, raw_ann in merged_ann.items():
+        if not isinstance(raw_ann, str):
+            resolved[fname] = raw_ann
+            continue
+        try:
+            resolved[fname] = eval(raw_ann, globalns, localns)
+        except Exception:
+            resolved[fname] = Any
+    return resolved
 
 
 def _compile_typed_dict(cls: Any, seen: dict[type[Any], SchemaNode]) -> SchemaNode:

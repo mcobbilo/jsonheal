@@ -120,6 +120,127 @@ def _sanitize_surrogates_tree(val: Any) -> Any:
     return out_root
 
 
+def _format_huge_int(val: int) -> str:
+    """Serialize >4300-digit ints in base-10^1000 chunks without mutating sys limits."""
+    if val == 0:
+        return "0"
+    neg = val < 0
+    n = -val if neg else val
+    base = 10**1000
+    parts: list[str] = []
+    while n >= base:
+        n, rem = divmod(n, base)
+        parts.append(f"{rem:01000d}")
+    parts.append(str(n))
+    if neg:
+        parts.append("-")
+    parts.reverse()
+    return "".join(parts)
+
+
+def _dumps_iterative(
+    root: Any,
+    *,
+    indent: int | None,
+    ensure_ascii: bool,
+) -> str:
+    """Explicit-stack RFC 8259 JSON serializer for >1000-depth containers & >4300-digit ints."""
+    item_sep = ", " if indent is None else ","
+    kv_sep = ": "
+    pad_unit = (" " * indent) if (indent is not None and indent > 0) else ""
+    use_nl = indent is not None
+
+    out: list[str] = []
+    # Stack frame: [kind, obj_or_str, items_list, index, depth]
+    # kind 0 = value, kind 1 = array_cont, kind 2 = dict_cont, kind 3 = literal_token
+    stack: list[Any] = [[0, root, None, 0, 0]]
+
+    while stack:
+        frame = stack[-1]
+        fkind = frame[0]
+
+        if fkind == 3:
+            out.append(frame[1])
+            stack.pop()
+            continue
+
+        if fkind == 0:
+            stack.pop()
+            cur = frame[1]
+            depth = frame[4]
+            if cur is None:
+                out.append("null")
+            elif cur is True:
+                out.append("true")
+            elif cur is False:
+                out.append("false")
+            elif isinstance(cur, int):
+                if cur.bit_length() > 13000:
+                    out.append(_format_huge_int(cur))
+                else:
+                    out.append(str(cur))
+            elif isinstance(cur, float):
+                out.append(json.dumps(cur, allow_nan=False))
+            elif isinstance(cur, str):
+                out.append(json.dumps(cur, ensure_ascii=ensure_ascii))
+            elif isinstance(cur, list):
+                if not cur:
+                    out.append("[]")
+                else:
+                    out.append("[")
+                    stack.append([1, cur, cur, 0, depth + 1])
+            elif isinstance(cur, dict):
+                if not cur:
+                    out.append("{}")
+                else:
+                    out.append("{")
+                    stack.append([2, cur, list(cur.items()), 0, depth + 1])
+            else:
+                stack.append([0, _json_fallback_default(cur), None, 0, depth])
+            continue
+
+        if fkind == 1:
+            arr: list[Any] = frame[2]
+            idx: int = frame[3]
+            depth = frame[4]
+            if idx >= len(arr):
+                stack.pop()
+                if use_nl:
+                    out.append("\n" + pad_unit * (depth - 1) + "]")
+                else:
+                    out.append("]")
+                continue
+            if idx > 0:
+                out.append(item_sep)
+            if use_nl:
+                out.append("\n" + pad_unit * depth)
+            frame[3] = idx + 1
+            stack.append([0, arr[idx], None, 0, depth])
+            continue
+
+        # fkind == 2 (dict continuation)
+        entries: list[tuple[Any, Any]] = frame[2]
+        idx = frame[3]
+        depth = frame[4]
+        if idx >= len(entries):
+            stack.pop()
+            if use_nl:
+                out.append("\n" + pad_unit * (depth - 1) + "}")
+            else:
+                out.append("}")
+            continue
+        if idx > 0:
+            out.append(item_sep)
+        k_raw, v_raw = entries[idx]
+        k_str = k_raw if isinstance(k_raw, str) else str(k_raw)
+        prefix = ("\n" + pad_unit * depth) if use_nl else ""
+        out.append(prefix + json.dumps(k_str, ensure_ascii=ensure_ascii) + kv_sep)
+        frame[3] = idx + 1
+        stack.append([0, v_raw, None, 0, depth])
+
+    return "".join(out)
+
+
 def _json_fallback_default(obj: Any) -> Any:
     if isinstance(obj, enum.Enum):
         return obj.value
@@ -168,6 +289,7 @@ def repair(
         strip_extra_fields=strip_extra_fields,
         normalize_keys=normalize_keys,
         return_instance=return_instance,
+        strict=strict,
     )
 
 
@@ -195,10 +317,17 @@ def repair_to_json(
         strict=strict,
     )
     sanitized = _sanitize_surrogates_tree(healed)
-    return json.dumps(
-        sanitized,
-        indent=indent,
-        ensure_ascii=ensure_ascii,
-        allow_nan=False,
-        default=_json_fallback_default,
-    )
+    try:
+        return json.dumps(
+            sanitized,
+            indent=indent,
+            ensure_ascii=ensure_ascii,
+            allow_nan=False,
+            default=_json_fallback_default,
+        )
+    except (RecursionError, ValueError):
+        return _dumps_iterative(
+            sanitized,
+            indent=indent,
+            ensure_ascii=ensure_ascii,
+        )

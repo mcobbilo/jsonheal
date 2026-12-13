@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import sys
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any, SupportsIndex
@@ -98,6 +99,7 @@ _COMMENT_LINE = 1
 _COMMENT_BLOCK = 2
 
 _NUM_CHARS_RE = re.compile(r"[0-9eE.+\-_]+")
+_GETREFCOUNT = getattr(sys, "getrefcount", None)
 
 
 def _unshare_child(val: Any) -> Any:
@@ -118,7 +120,7 @@ def _unshare_child(val: Any) -> Any:
 class _CowDict(dict[str, Any]):
     """Clone-on-Read copy-on-write dict for O(1) multi-snapshot isolation."""
 
-    __slots__ = ("_backup", "_cache", "_shared", "_src_id")
+    __slots__ = ("_backup", "_cache", "_mutated", "_shared", "_src_id")
 
     def __init__(
         self,
@@ -133,6 +135,7 @@ class _CowDict(dict[str, Any]):
         self._shared = shared
         self._cache = cache
         self._backup: dict[str, Any] | None = None
+        self._mutated = False
 
     def _detach_shared(self) -> None:
         self._backup = dict(super().items())
@@ -140,14 +143,17 @@ class _CowDict(dict[str, Any]):
             self._cache.pop(self._src_id, None)
             self._cache = None
         self._shared = False
+        self._mutated = True
 
     def _unshare_all_children(self) -> None:
         for k, v in super().items():
             t = type(v)
             if t is _CowDict or t is _CowList:
                 if v._shared:
+                    self._mutated = True
                     super().__setitem__(k, t(v, src_id=v._src_id, shared=False))
                 elif v._backup is not None:
+                    self._mutated = True
                     super().__setitem__(k, t(v._backup, src_id=v._src_id, shared=False))
 
     def __getitem__(self, key: str) -> Any:
@@ -157,31 +163,41 @@ class _CowDict(dict[str, Any]):
             if val._shared:
                 val = t(val, src_id=val._src_id, shared=False)
                 if not self._shared:
+                    self._mutated = True
                     super().__setitem__(key, val)
             elif val._backup is not None:
                 val = t(val._backup, src_id=val._src_id, shared=False)
                 if not self._shared:
+                    self._mutated = True
                     super().__setitem__(key, val)
         return val
 
     def __setitem__(self, key: str, value: Any) -> None:
         if self._shared:
             self._detach_shared()
+        else:
+            self._mutated = True
         super().__setitem__(key, value)
 
     def __delitem__(self, key: str) -> None:
         if self._shared:
             self._detach_shared()
+        else:
+            self._mutated = True
         super().__delitem__(key)
 
     def clear(self) -> None:
         if self._shared:
             self._detach_shared()
+        else:
+            self._mutated = True
         super().clear()
 
     def update(self, *args: Any, **kwargs: Any) -> None:
         if self._shared:
             self._detach_shared()
+        else:
+            self._mutated = True
         super().update(*args, **kwargs)
 
     def get(self, key: str, default: Any = None) -> Any:
@@ -194,19 +210,41 @@ class _CowDict(dict[str, Any]):
             return self[key]
         if self._shared:
             self._detach_shared()
+        else:
+            self._mutated = True
         super().__setitem__(key, default)
         return default
 
     def pop(self, *args: Any) -> Any:
         if self._shared:
             self._detach_shared()
+        else:
+            self._mutated = True
         return _unshare_child(super().pop(*args))
 
     def popitem(self) -> tuple[str, Any]:
         if self._shared:
             self._detach_shared()
+        else:
+            self._mutated = True
         k, val = super().popitem()
         return k, _unshare_child(val)
+
+    def __ior__(self, other: Any, /) -> _CowDict:  # type: ignore[misc, override]
+        if self._shared:
+            self._detach_shared()
+        else:
+            self._mutated = True
+        super().__ior__(other)
+        return self
+
+    def __or__(self, other: dict[Any, Any], /) -> dict[Any, Any]:
+        base: dict[Any, Any] = {k: _unshare_child(v) for k, v in super().items()}
+        return base | other
+
+    def __ror__(self, other: dict[Any, Any], /) -> dict[Any, Any]:
+        rhs: dict[Any, Any] = {k: _unshare_child(v) for k, v in super().items()}
+        return other | rhs
 
     def values(self) -> Any:
         self._unshare_all_children()
@@ -467,6 +505,7 @@ class ContainerFrame:
     snap_mirror: Any = None
     snap_synced: int = 0
     dirty_keys: list[str] | None = None
+    snap_temp_keys: list[tuple[str, bool, Any]] | None = None
 
 
 def _clone_json_iterative(root: Any) -> Any:
@@ -530,7 +569,35 @@ def _clone_json(val: Any, depth: int = 0) -> Any:
     return val
 
 
-def _parse_number_token(tok: str) -> int | float | object:
+_MAX_BIGINT_DIGITS = 32_768
+
+
+def _parse_huge_int(digits: str, *, neg: bool = False) -> int | str:
+    """Parse 4301..32768-digit ints in base-10^1000 chunks; cap >32768 as str (CVE-2020-10735)."""
+    if len(digits) > _MAX_BIGINT_DIGITS:
+        return ("-" + digits) if neg else digits
+    acc = 0
+    n = len(digits)
+    step = 1000
+    for i in range(0, n, step):
+        chunk = digits[i : i + step]
+        acc = acc * (10 ** len(chunk)) + int(chunk)
+    return -acc if neg else acc
+
+
+def _is_short_int_head(buf: str, start: int, end: int) -> bool:
+    """Return True if buf[start:end] is [+-]?\\d{1,3} (leading group of thousands number)."""
+    i = start
+    if i < end and buf[i] in ("+", "-"):
+        i += 1
+    dlen = end - i
+    if not (1 <= dlen <= 3):
+        return False
+    seg = buf[i:end]
+    return seg.isascii() and seg.isdigit()
+
+
+def _parse_number_token(tok: str) -> int | float | str | object:
     """Parse an LLM-formatted number token. Returns _SENTINEL if not a number."""
     if not tok:
         return _SENTINEL
@@ -538,10 +605,9 @@ def _parse_number_token(tok: str) -> int | float | object:
     if c0 not in "0123456789+-.":
         return _SENTINEL
     if "0" <= c0 <= "9" and tok.isascii() and tok.isdigit():
-        try:
-            return int(tok)
-        except ValueError:
-            return _SENTINEL
+        if len(tok) > 4000:
+            return _parse_huge_int(tok)
+        return int(tok)
 
     s = tok.replace("_", "") if "_" in tok else tok
     if not s:
@@ -578,13 +644,20 @@ def _parse_number_token(tok: str) -> int | float | object:
             fval = float(normalized)
             if math.isnan(fval) or math.isinf(fval):
                 return None
-            return 0.0 if fval == 0.0 else fval
+            return fval
+        if len(body) > 4000 and body.isascii() and body.isdigit():
+            return _parse_huge_int(body, neg=(sign == "-"))
         return int(normalized)
     except ValueError:
         return _SENTINEL
 
 
-def _resolve_bareword(tok: str, *, allow_eof_prefix: bool) -> tuple[Any, bool]:
+def _resolve_bareword(
+    tok: str,
+    *,
+    emit_bareword: bool,
+    at_true_eof: bool = False,
+) -> tuple[Any, bool]:
     """Resolve a bareword token. Returns (value, is_typed_literal_or_number)."""
     if tok in _EXACT_KEYWORDS:
         return _EXACT_KEYWORDS[tok], True
@@ -593,9 +666,10 @@ def _resolve_bareword(tok: str, *, allow_eof_prefix: bool) -> tuple[Any, bool]:
     if num is not _SENTINEL:
         return num, True
 
-    if allow_eof_prefix:
-        if tok in _EOF_KEYWORD_PREFIXES:
-            return _EOF_KEYWORD_PREFIXES[tok], True
+    if at_true_eof and tok in _EOF_KEYWORD_PREFIXES:
+        return _EOF_KEYWORD_PREFIXES[tok], True
+
+    if emit_bareword:
         if tok in ("-", "+", "."):
             return _SENTINEL, False
         return tok, False
@@ -652,6 +726,61 @@ def _scan_value_token(
         if not eof:
             return None, pos, True
         return buf[pos:end1], end1, False
+
+    # Support slash-separated barewords (e.g. N/A, 1/2) without swallowing // or /* comments.
+    while end1 < n and buf[end1] == "/":
+        if end1 + 1 >= n:
+            if not eof:
+                return None, pos, False
+            break
+        nxt_slash = buf[end1 + 1]
+        if nxt_slash in ("/", "*"):
+            break
+        m_seg = BAREWORD_RE.match(buf, end1 + 1)
+        if m_seg is None:
+            break
+        if m_seg.end() >= n and not eof:
+            return None, pos, False
+        end1 = m_seg.end()
+
+    # In object values, recover unquoted thousands-separated numbers (e.g. 1,234 or 1,234.50).
+    if allow_multiword and end1 < n and buf[end1] == "," and _is_short_int_head(buf, pos, end1):
+        if end1 + 1 >= n and not eof:
+            return None, pos, False
+        scan_p = end1
+        groups = 0
+        while scan_p < n and buf[scan_p] == ",":
+            g_start = scan_p + 1
+            g_end = g_start + 3
+            if g_end > n:
+                tail_digits = buf[g_start:n]
+                if not eof and (
+                    not tail_digits or (tail_digits.isascii() and tail_digits.isdigit())
+                ):
+                    return None, pos, False
+                break
+            seg3 = buf[g_start:g_end]
+            if not (seg3.isascii() and seg3.isdigit()):
+                break
+            if g_end < n and buf[g_end].isdigit():
+                groups = 0
+                break
+            if g_end == n and not eof:
+                return None, pos, False
+            groups += 1
+            scan_p = g_end
+        if groups > 0:
+            if scan_p < n and buf[scan_p] == ".":
+                m_frac = BAREWORD_RE.match(buf, scan_p)
+                if m_frac is not None:
+                    if m_frac.end() >= n and not eof:
+                        return None, pos, False
+                    scan_p = m_frac.end()
+            after_n, _, wr_n = _skip_ws_and_comments(buf, scan_p, eof)
+            if wr_n or (after_n >= n and not eof):
+                return None, pos, False
+            if after_n >= n or buf[after_n] != ":":
+                return buf[pos:scan_p].replace(",", ""), scan_p, False
 
     # Check URI scheme continuation: e.g. https://example.com/a?x=1
     if buf[end1] == ":":
@@ -750,11 +879,13 @@ class IncrementalParser:
         "_pending_bw_len",
         "_phase",
         "_pos",
+        "_retired_containers",
         "_root",
         "_root_epoch",
         "_root_hint",
         "_saved_candidate",
         "_saved_candidate_had_kv",
+        "_saved_candidate_strong",
         "_saved_primitive",
         "_saw_kv_pair",
         "_saw_leading_prose",
@@ -778,6 +909,7 @@ class IncrementalParser:
         self._saw_strong_kv = False
         self._saved_candidate: Any = _SENTINEL
         self._saved_candidate_had_kv = False
+        self._saved_candidate_strong = False
         self._saved_primitive: Any = _SENTINEL
 
         # Active JSON state
@@ -791,6 +923,7 @@ class IncrementalParser:
         self._active_string: StringScannerState | None = None
         self._parsing_root_primitive = False
         self._closed_snap_cache: dict[int, Any] = {}
+        self._retired_containers: list[Any] = []
         self._waiting_bw = False
         self._bw_num_ok = False
         self._pending_bw: list[str] = []
@@ -808,6 +941,7 @@ class IncrementalParser:
         self._saw_strong_kv = False
         self._saved_candidate = _SENTINEL
         self._saved_candidate_had_kv = False
+        self._saved_candidate_strong = False
         self._saved_primitive = _SENTINEL
         self._root = _SENTINEL
         self._root_epoch = 0
@@ -819,6 +953,7 @@ class IncrementalParser:
         self._active_string = None
         self._parsing_root_primitive = False
         self._closed_snap_cache.clear()
+        self._retired_containers.clear()
         self._waiting_bw = False
         self._bw_num_ok = False
         self._pending_bw.clear()
@@ -828,6 +963,9 @@ class IncrementalParser:
         if self._pos > 0:
             self._buf = self._buf[self._pos :]
             self._pos = 0
+            if self._active_string is not None:
+                self._active_string.cached_comment_end = -1
+                self._active_string.cached_comment_nl_pos = -1
 
     def _drain_comment(self, eof: bool) -> bool:
         """Drain active // or /* comment in O(|chunk|). Returns True when comment ends."""
@@ -887,6 +1025,8 @@ class IncrementalParser:
                 base = "" if self._pos >= len(self._buf) else self._buf[self._pos :]
                 self._buf = base + ws_tail + chunk
                 self._pos = 0
+                active_str.cached_comment_end = -1
+                active_str.cached_comment_nl_pos = -1
                 chunk = ""
             else:
                 active_str.waiting_mode = WAIT_NONE
@@ -923,6 +1063,9 @@ class IncrementalParser:
             else:
                 self._buf = self._buf[self._pos :] + chunk
                 self._pos = 0
+            if self._active_string is not None:
+                self._active_string.cached_comment_end = -1
+                self._active_string.cached_comment_nl_pos = -1
 
         while True:
             if self._comment_mode != _COMMENT_NONE and not self._drain_comment(eof):
@@ -994,6 +1137,33 @@ class IncrementalParser:
         stack = self._stack
         depth = len(stack)
 
+        # Top-down pass: revert temp keys in-place when unshared (refcount == 2), else detach.
+        for idx in range(depth):
+            fr = stack[idx]
+            if fr.kind == _KIND_OBJECT and fr.snap_mirror is not None:
+                if fr.snap_mirror._mutated:
+                    fr.snap_mirror = None
+                    if fr.snap_temp_keys is not None:
+                        fr.snap_temp_keys.clear()
+                elif _GETREFCOUNT is not None and _GETREFCOUNT(fr.snap_mirror) == 2:
+                    if fr.snap_temp_keys:
+                        for tk, had_prev, prev_v in reversed(fr.snap_temp_keys):
+                            if had_prev:
+                                dict.__setitem__(fr.snap_mirror, tk, prev_v)
+                            else:
+                                dict.pop(fr.snap_mirror, tk, None)
+                        fr.snap_temp_keys.clear()
+                else:
+                    cloned_m = _CowDict(dict.items(fr.snap_mirror), shared=False)
+                    if fr.snap_temp_keys:
+                        for tk, had_prev, prev_v in reversed(fr.snap_temp_keys):
+                            if had_prev:
+                                dict.__setitem__(cloned_m, tk, prev_v)
+                            else:
+                                dict.pop(cloned_m, tk, None)
+                        fr.snap_temp_keys.clear()
+                    fr.snap_mirror = cloned_m
+
         child_clone: Any = _SENTINEL
         for idx in range(depth - 1, -1, -1):
             frame = stack[idx]
@@ -1004,15 +1174,15 @@ class IncrementalParser:
             if frame.kind == _KIND_OBJECT:
                 ak = frame.attached_key if has_open_child else None
                 if frame.snap_mirror is None:
-                    mirror_d: dict[str, Any] = {}
+                    mirror_d = _CowDict(shared=False)
                     for k, v in src.items():
                         if has_open_child and k == ak and v is open_child_obj:
-                            mirror_d[k] = None
+                            dict.__setitem__(mirror_d, k, None)
                         else:
-                            mirror_d[k] = (
-                                _get_cow_snapshot(v, cache)
-                                if type(v) in (dict, list)
-                                else v
+                            dict.__setitem__(
+                                mirror_d,
+                                k,
+                                _get_cow_snapshot(v, cache) if type(v) in (dict, list) else v,
                             )
                     frame.snap_mirror = mirror_d
                     if frame.dirty_keys is not None:
@@ -1024,21 +1194,37 @@ class IncrementalParser:
                             if dk in src:
                                 dv = src[dk]
                                 if has_open_child and dk == ak and dv is open_child_obj:
-                                    mirror_d[dk] = None
+                                    dict.__setitem__(mirror_d, dk, None)
                                 else:
-                                    mirror_d[dk] = (
-                                        _get_cow_snapshot(dv, cache)
-                                        if type(dv) in (dict, list)
-                                        else dv
+                                    dict.__setitem__(
+                                        mirror_d,
+                                        dk,
+                                        (
+                                            _get_cow_snapshot(dv, cache)
+                                            if type(dv) in (dict, list)
+                                            else dv
+                                        ),
                                     )
                         frame.dirty_keys.clear()
 
-                d_out = _CowDict(mirror_d, shared=False)
                 if has_open_child and ak is not None and child_clone is not _SENTINEL:
-                    d_out[ak] = child_clone
+                    had_ak = dict.__contains__(mirror_d, ak)
+                    prev_ak = dict.get(mirror_d, ak) if had_ak else None
+                    if frame.snap_temp_keys is None:
+                        frame.snap_temp_keys = [(ak, had_ak, prev_ak)]
+                    else:
+                        frame.snap_temp_keys.append((ak, had_ak, prev_ak))
+                    dict.__setitem__(mirror_d, ak, child_clone)
                 if idx == depth - 1 and inflight is not _SENTINEL and frame.pending_key is not None:
-                    d_out[frame.pending_key] = inflight
-                child_clone = d_out
+                    pk_inf = frame.pending_key
+                    had_pk = dict.__contains__(mirror_d, pk_inf)
+                    prev_pk = dict.get(mirror_d, pk_inf) if had_pk else None
+                    if frame.snap_temp_keys is None:
+                        frame.snap_temp_keys = [(pk_inf, had_pk, prev_pk)]
+                    else:
+                        frame.snap_temp_keys.append((pk_inf, had_pk, prev_pk))
+                    dict.__setitem__(mirror_d, pk_inf, inflight)
+                child_clone = mirror_d
             else:
                 open_last = has_open_child and bool(src) and src[-1] is open_child_obj
                 closed_len = len(src) - (1 if open_last else 0)
@@ -1124,7 +1310,11 @@ class IncrementalParser:
                         self._pos = 0
                     m = BAREWORD_RE.match(self._buf, self._pos)
                     if m is not None:
-                        inflight, _ = _resolve_bareword(m.group(0), allow_eof_prefix=False)
+                        inflight, _ = _resolve_bareword(
+                            m.group(0),
+                            emit_bareword=False,
+                            at_true_eof=False,
+                        )
 
         if self._stack:
             return self._spine_snapshot(inflight)
@@ -1169,6 +1359,7 @@ class IncrementalParser:
         self._root = container
         self._stack = [frame]
         self._closed_snap_cache.clear()
+        self._retired_containers.clear()
         self._obj_depth = 1 if ch == "{" else 0
         self._arr_depth = 1 if ch != "{" else 0
         self._tuple_depth = 0
@@ -1217,11 +1408,15 @@ class IncrementalParser:
         """Handle ``` at self._pos. Returns (progressed, entered_json)."""
         buf = self._buf
         n = len(buf)
-        if n - self._pos < 3:
-            if not eof:
+        if not buf.startswith("```", self._pos):
+            if n - self._pos < 3 and "```".startswith(buf[self._pos : n]) and not eof:
                 return False, False
-            self._pos = n
-            return False, False
+            k = self._pos + 1
+            while k < n and buf[k] == "`":
+                k += 1
+            self._pos = k
+            self._saw_leading_prose = True
+            return True, False
 
         if self._in_fence:
             self._in_fence = False
@@ -1233,15 +1428,14 @@ class IncrementalParser:
             if not eof:
                 if n - self._pos > 64:
                     raw_hdr = buf[self._pos + 3 : n]
-                    stripped_hdr = raw_hdr.lstrip(" \t\r")
-                    if not stripped_hdr:
+                    parts = raw_hdr.split(None, 1)
+                    if not parts:
                         self._buf = "``` "
                         self._pos = 0
-                    elif any(ws in stripped_hdr for ws in (" ", "\t", "\r")):
-                        first_tok = stripped_hdr.split(None, 1)[0][:16]
-                        self._buf = f"```{first_tok} "
+                    elif len(parts) > 1 or raw_hdr[-1].isspace():
+                        self._buf = f"```{parts[0][:16]} "
                         self._pos = 0
-                    elif len(stripped_hdr) > 32:
+                    elif len(parts[0]) > 32:
                         self._buf = "```other "
                         self._pos = 0
                 return False, False
@@ -1250,6 +1444,7 @@ class IncrementalParser:
 
         raw_info = buf[self._pos + 3 : nl_idx].strip()
         tag = raw_info.split(None, 1)[0].lower() if raw_info else ""
+        is_json_tag = tag in ("", "json", "jsonc", "json5", "jsonl")
         after, _, wait_r = _skip_ws_and_comments(buf, nl_idx + 1, eof)
         if wait_r:
             return False, False
@@ -1260,10 +1455,14 @@ class IncrementalParser:
             return False, False
 
         ch = buf[after]
-        if ch == "{" or (ch == "[" and self._root_hint != "object"):
+        if (not self._saved_candidate_strong or is_json_tag) and (
+            ch == "{" or (ch == "[" and self._root_hint != "object")
+        ):
             self._in_fence = True
             self._saw_leading_prose = False
             self._saved_primitive = _SENTINEL
+            self._saved_candidate = _SENTINEL
+            self._saved_candidate_strong = False
             self._pos = after + 1
             self._begin_container(ch, speculative=False)
             return True, True
@@ -1438,16 +1637,22 @@ class IncrementalParser:
                 progressed, entered = self._handle_fence_at_pos(eof)
                 if entered and self._root is not _SENTINEL:
                     self._saved_candidate = _SENTINEL
+                    self._saved_candidate_strong = False
                 return progressed
 
-            if ch == "{" or (ch == "[" and self._root_hint != "object"):
+            if not self._saved_candidate_strong and (
+                ch == "{" or (ch == "[" and self._root_hint != "object")
+            ):
                 self._pos += 1
                 self._begin_container(ch, speculative=True)
                 return True
 
             nxt = self._pos + 1
             best = n
-            for needle in ("{", "[", "`", "/"):
+            needles: tuple[str, ...] = (
+                ("`", "/") if self._saved_candidate_strong else ("{", "[", "`", "/")
+            )
+            for needle in needles:
                 idx = buf.find(needle, nxt)
                 if idx != -1 and idx < best:
                     best = idx
@@ -1475,6 +1680,10 @@ class IncrementalParser:
         if top.kind == _KIND_OBJECT:
             if top.pending_key is not None:
                 pk = top.pending_key
+                if pk in top.container:
+                    old_v = top.container[pk]
+                    if type(old_v) is dict or type(old_v) is list:
+                        self._retired_containers.append(old_v)
                 top.container[pk] = value
                 top.attached_key = pk
                 if top.snap_mirror is not None:
@@ -1529,18 +1738,27 @@ class IncrementalParser:
                 self._saw_strong_kv if self._saved_candidate_had_kv else self._saw_kv_pair
             )
             if promoted:
-                self._saved_candidate = _SENTINEL
-                self._phase = _PHASE_DONE
+                if self._in_fence or not self._saw_leading_prose:
+                    self._saved_candidate = _SENTINEL
+                    self._saved_candidate_strong = False
+                    self._phase = _PHASE_DONE
+                else:
+                    self._saved_candidate = self._root
+                    self._saved_candidate_had_kv = self._saw_kv_pair
+                    self._saved_candidate_strong = self._saw_strong_kv
+                    self._root = _SENTINEL
+                    self._phase = _PHASE_POST_CANDIDATE_SCAN
             else:
                 self._root = _SENTINEL
                 self._phase = _PHASE_POST_CANDIDATE_SCAN
             return
 
-        if self._in_fence or not self._saw_leading_prose or self._saw_strong_kv:
+        if self._in_fence or not self._saw_leading_prose:
             self._phase = _PHASE_DONE
         else:
             self._saved_candidate = self._root
             self._saved_candidate_had_kv = self._saw_kv_pair
+            self._saved_candidate_strong = self._saw_strong_kv
             self._root = _SENTINEL
             self._phase = _PHASE_POST_CANDIDATE_SCAN
 
@@ -1569,20 +1787,15 @@ class IncrementalParser:
             self._finish_frame_close()
             return True
 
-        match_idx = -1
-        for i in range(len(self._stack) - 2, -1, -1):
-            fr = self._stack[i]
-            if closer == ")":
-                ok = fr.kind == _KIND_ARRAY and fr.is_tuple
-            elif closer == "}":
-                ok = fr.kind == _KIND_OBJECT
-            else:
-                ok = fr.kind == _KIND_ARRAY
-            if ok:
-                match_idx = i
-                break
+        # O(1) ancestor existence check before touching self._stack.
+        if closer == ")":
+            has_ancestor = self._tuple_depth > 0
+        elif closer == "}":
+            has_ancestor = self._obj_depth > 0
+        else:
+            has_ancestor = self._arr_depth > 0
 
-        if match_idx == -1:
+        if not has_ancestor or len(self._stack) < 2:
             self._pos += 1
             self._pop_top_frame()
             self._finish_frame_close()
@@ -1620,6 +1833,25 @@ class IncrementalParser:
                     self._pop_top_frame()
                     parent_below.state = _OBJ_AFTER_VALUE
                     return True
+
+        match_idx = -1
+        for i in range(len(self._stack) - 2, -1, -1):
+            fr = self._stack[i]
+            if closer == ")":
+                ok = fr.kind == _KIND_ARRAY and fr.is_tuple
+            elif closer == "}":
+                ok = fr.kind == _KIND_OBJECT
+            else:
+                ok = fr.kind == _KIND_ARRAY
+            if ok:
+                match_idx = i
+                break
+
+        if match_idx == -1:
+            self._pos += 1
+            self._pop_top_frame()
+            self._finish_frame_close()
+            return True
 
         self._pos += 1
         while len(self._stack) > match_idx:
@@ -1917,6 +2149,10 @@ class IncrementalParser:
                     ):
                         pk = top.pending_key
                         if pk is not None:
+                            if pk in top.container:
+                                old_v = top.container[pk]
+                                if type(old_v) is dict or type(old_v) is list:
+                                    self._retired_containers.append(old_v)
                             top.container[pk] = buf[start:end_q]
                             top.attached_key = pk
                             if top.snap_mirror is not None:
@@ -1942,23 +2178,40 @@ class IncrementalParser:
                 m_fast = bw_match(buf, pos)
                 if m_fast is not None:
                     end_fast = m_fast.end()
-                    if end_fast < n and buf[end_fast] in (",", "}", "]", "\n", "\r"):
+                    if (
+                        end_fast < n
+                        and buf[end_fast] in (",", "}", "]", "\n", "\r")
+                        and not (
+                            buf[end_fast] == ","
+                            and (end_fast + 1 >= n or "0" <= buf[end_fast + 1] <= "9")
+                            and _is_short_int_head(buf, pos, end_fast)
+                        )
+                    ):
                         tok_f = buf[pos:end_fast]
                         if tok_f in _EXACT_KEYWORDS:
                             val_f: Any = _EXACT_KEYWORDS[tok_f]
                             typed_f = True
                         elif "0" <= tok_f[0] <= "9" and tok_f.isascii() and tok_f.isdigit():
-                            try:
-                                val_f = int(tok_f)
-                                typed_f = True
-                            except ValueError:
-                                val_f, typed_f = _resolve_bareword(tok_f, allow_eof_prefix=True)
+                            val_f = (
+                                int(tok_f)
+                                if len(tok_f) <= 4000
+                                else _parse_huge_int(tok_f)
+                            )
+                            typed_f = True
                         else:
-                            val_f, typed_f = _resolve_bareword(tok_f, allow_eof_prefix=True)
+                            val_f, typed_f = _resolve_bareword(
+                                tok_f,
+                                emit_bareword=True,
+                                at_true_eof=False,
+                            )
                         pos = end_fast
                         if val_f is not _SENTINEL:
                             pk = top.pending_key
                             if pk is not None:
+                                if pk in top.container:
+                                    old_v = top.container[pk]
+                                    if type(old_v) is dict or type(old_v) is list:
+                                        self._retired_containers.append(old_v)
                                 top.container[pk] = val_f
                                 top.attached_key = pk
                                 if top.snap_mirror is not None:
@@ -1995,11 +2248,19 @@ class IncrementalParser:
                     )
                     return False
                 if tok:
-                    val, is_typed = _resolve_bareword(tok, allow_eof_prefix=True)
+                    val, is_typed = _resolve_bareword(
+                        tok,
+                        emit_bareword=True,
+                        at_true_eof=(eof and new_pos >= n),
+                    )
                     pos = new_pos
                     if val is not _SENTINEL:
                         pk = top.pending_key
                         if pk is not None:
+                            if pk in top.container:
+                                old_v = top.container[pk]
+                                if type(old_v) is dict or type(old_v) is list:
+                                    self._retired_containers.append(old_v)
                             top.container[pk] = val
                             top.attached_key = pk
                             if top.snap_mirror is not None:
@@ -2089,7 +2350,11 @@ class IncrementalParser:
                     )
                     return False
                 if tok:
-                    val, _ = _resolve_bareword(tok, allow_eof_prefix=True)
+                    val, _ = _resolve_bareword(
+                        tok,
+                        emit_bareword=True,
+                        at_true_eof=(eof and new_pos >= n),
+                    )
                     pos = new_pos
                     if val is not _SENTINEL:
                         top.container.append(val)
@@ -2258,6 +2523,7 @@ class StreamRepairer:
                 strip_extra_fields=self._strip_extra_fields,
                 normalize_keys=self._normalize_keys,
                 return_instance=self._return_instance,
+                strict=self._strict,
             )
         return _clone_json(value)
 

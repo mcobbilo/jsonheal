@@ -51,7 +51,7 @@ data = repair(raw)
 rfc_json = repair_to_json(raw, indent=2)
 ```
 
-Pass `strict=True` to raise `RepairError` if the input contains no recoverable JSON value.
+Pass `strict=True` to raise `RepairError` if the input contains no recoverable JSON value, or (when `schema` is given) if required fields without explicit defaults are missing or a field value cannot be coerced to the target schema type. Pass `fill_defaults=False` with `return_instance=True` to raise `RepairError` instead of synthesizing zero-values for missing required fields.
 
 ---
 
@@ -129,7 +129,7 @@ uv run python benchmarks/bench_repair.py
 
 - **Ambiguous Unescaped Quotes:** When an LLM omits backslash escapes around interior double quotes, `jsonheal` resolves whether `"` closes the string or is interior via bounded deterministic lookahead (`:`, `,`, `}`, `]`, comments, or a newline followed by a new key/value). Inputs with inherent lexical ambiguity—such as `{"a": "foo", "b": "bar"}` corrupted into `{"a": "foo", "b" is fine"}`—resolve deterministically without exponential backtracking.
 - **Monotonic Root Snapshots in `StreamRepairer`:** Unconfirmed top-level scalars (`"True enough, here is {...}"`) are held during `feed()` until a closing markdown fence or `finalize()` confirms no JSON container follows, ensuring `feed()` never flickers root types or regresses from a non-`None` snapshot back to `None`.
-- **Big-Integer DoS Guard:** Unquoted integers exceeding Python's `sys.get_int_max_str_digits()` limit (4,300 digits by default, CVE-2020-10735) are preserved losslessly as `str` rather than disabling CPython's quadratic bigint conversion guard.
+- **Big-Integer DoS Guard:** Unquoted integers up to 32,768 digits parse to exact `int` values via bounded base-$10^{1000}$ chunking without mutating `sys.set_int_max_str_digits()`; integers exceeding 32,768 digits are preserved losslessly as `str` to prevent quadratic bigint conversion DoS (CVE-2020-10735).
 
 ---
 

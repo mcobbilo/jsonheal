@@ -6,7 +6,7 @@
 
 1. **Strictly Zero Runtime Dependencies:** `dependencies = []` in `pyproject.toml`. Uses only the Python 3.10+ standard library. Supports Pydantic v2 models strictly via duck-typing (`model_json_schema`, `model_validate`) without importing `pydantic`.
 2. **Amortized Linear-Time State Machine ($\mathcal{O}(N)$):** No backtracking regexes over full payloads. Uses an explicit character-by-character state machine with resumable cursor checkpoints so streaming runs in $\mathcal{O}(|\text{chunk}|)$ amortized work per chunk.
-3. **Deterministic Total Function:** Identical inputs and options always produce identical outputs. Never raises `json.JSONDecodeError`. Only raises `RepairError` when `strict=True` and no recoverable JSON value exists.
+3. **Deterministic Total Function:** Identical inputs and options always produce identical outputs. Never raises `json.JSONDecodeError`. Only raises `RepairError` when `strict=True` (no recoverable JSON value or uncoercible/missing required schema fields) or when `return_instance=True` is combined with `fill_defaults=False` on incomplete inputs.
 4. **Streaming Consistency Invariant:** Feeding any string 1 character at a time (or in arbitrary chunks) into `StreamRepairer.feed()` returns a valid, isolated Python snapshot at every step once the root container opens, and `StreamRepairer.finalize()` equals `repair()` on the full string.
 5. **PEP 561 Typed & Modern Packaging:** Ships `py.typed`, passes `mypy --strict` and `ruff check`, and conforms to PEP 639 SPDX license metadata.
 
