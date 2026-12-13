@@ -10,7 +10,7 @@ import re
 from typing import Any
 
 from .errors import RepairError
-from .parser import StreamRepairer, parse_raw
+from .parser import StreamRepairer, _format_huge_int, parse_raw
 
 __version__ = "0.1.0"
 __all__ = ["RepairError", "StreamRepairer", "__version__", "repair", "repair_to_json"]
@@ -118,24 +118,6 @@ def _sanitize_surrogates_tree(val: Any) -> Any:
                     dst.append(v)
 
     return out_root
-
-
-def _format_huge_int(val: int) -> str:
-    """Serialize >4300-digit ints in base-10^1000 chunks without mutating sys limits."""
-    if val == 0:
-        return "0"
-    neg = val < 0
-    n = -val if neg else val
-    base = 10**1000
-    parts: list[str] = []
-    while n >= base:
-        n, rem = divmod(n, base)
-        parts.append(f"{rem:01000d}")
-    parts.append(str(n))
-    if neg:
-        parts.append("-")
-    parts.reverse()
-    return "".join(parts)
 
 
 def _dumps_iterative(

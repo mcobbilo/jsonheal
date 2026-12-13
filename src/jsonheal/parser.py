@@ -585,8 +585,26 @@ def _parse_huge_int(digits: str, *, neg: bool = False) -> int | str:
     return -acc if neg else acc
 
 
+def _format_huge_int(val: int) -> str:
+    """Serialize >4300-digit ints in base-10^1000 chunks without mutating sys limits."""
+    if val == 0:
+        return "0"
+    neg = val < 0
+    n = -val if neg else val
+    base = 10**1000
+    parts: list[str] = []
+    while n >= base:
+        n, rem = divmod(n, base)
+        parts.append(f"{rem:01000d}")
+    parts.append(str(n))
+    if neg:
+        parts.append("-")
+    parts.reverse()
+    return "".join(parts)
+
+
 def _is_short_int_head(buf: str, start: int, end: int) -> bool:
-    """Return True if buf[start:end] is [+-]?\\d{1,3} (leading group of thousands number)."""
+    """Return True if buf[start:end] is [+-]?[1-9]\\d{0,2} (thousands group head)."""
     i = start
     if i < end and buf[i] in ("+", "-"):
         i += 1
@@ -594,7 +612,25 @@ def _is_short_int_head(buf: str, start: int, end: int) -> bool:
     if not (1 <= dlen <= 3):
         return False
     seg = buf[i:end]
-    return seg.isascii() and seg.isdigit()
+    return seg[0] != "0" and seg.isascii() and seg.isdigit()
+
+
+def _is_eof_tail(buf: str, idx: int, eof: bool) -> bool:
+    """Return True when eof=True and only whitespace/comments remain at buf[idx:]."""
+    if not eof:
+        return False
+    if idx >= len(buf):
+        return True
+    after, _, _ = _skip_ws_and_comments(buf, idx, True)
+    return after >= len(buf)
+
+
+def _should_pause_eof_kw_prefix(buf: str, idx: int, eof: bool) -> bool:
+    """Hold EOF-prefix keyword candidate during streaming while only ws/comments follow."""
+    if eof:
+        return False
+    after, _, wait_r = _skip_ws_and_comments(buf, idx, False)
+    return bool(wait_r) or after >= len(buf)
 
 
 def _parse_number_token(tok: str) -> int | float | str | object:
@@ -742,6 +778,9 @@ def _scan_value_token(
         if m_seg.end() >= n and not eof:
             return None, pos, False
         end1 = m_seg.end()
+
+    if end1 >= n:
+        return buf[pos:end1], end1, False
 
     # In object values, recover unquoted thousands-separated numbers (e.g. 1,234 or 1,234.50).
     if allow_multiword and end1 < n and buf[end1] == "," and _is_short_int_head(buf, pos, end1):
@@ -966,6 +1005,7 @@ class IncrementalParser:
             if self._active_string is not None:
                 self._active_string.cached_comment_end = -1
                 self._active_string.cached_comment_nl_pos = -1
+                self._active_string.cached_line_nl = -1
 
     def _drain_comment(self, eof: bool) -> bool:
         """Drain active // or /* comment in O(|chunk|). Returns True when comment ends."""
@@ -1027,6 +1067,7 @@ class IncrementalParser:
                 self._pos = 0
                 active_str.cached_comment_end = -1
                 active_str.cached_comment_nl_pos = -1
+                active_str.cached_line_nl = -1
                 chunk = ""
             else:
                 active_str.waiting_mode = WAIT_NONE
@@ -1066,6 +1107,7 @@ class IncrementalParser:
             if self._active_string is not None:
                 self._active_string.cached_comment_end = -1
                 self._active_string.cached_comment_nl_pos = -1
+                self._active_string.cached_line_nl = -1
 
         while True:
             if self._comment_mode != _COMMENT_NONE and not self._drain_comment(eof):
@@ -1444,7 +1486,7 @@ class IncrementalParser:
 
         raw_info = buf[self._pos + 3 : nl_idx].strip()
         tag = raw_info.split(None, 1)[0].lower() if raw_info else ""
-        is_json_tag = tag in ("", "json", "jsonc", "json5", "jsonl")
+        is_explicit_json_tag = tag in ("json", "jsonc", "json5", "jsonl")
         after, _, wait_r = _skip_ws_and_comments(buf, nl_idx + 1, eof)
         if wait_r:
             return False, False
@@ -1455,7 +1497,7 @@ class IncrementalParser:
             return False, False
 
         ch = buf[after]
-        if (not self._saved_candidate_strong or is_json_tag) and (
+        if (not self._saved_candidate_strong or is_explicit_json_tag) and (
             ch == "{" or (ch == "[" and self._root_hint != "object")
         ):
             self._in_fence = True
@@ -2199,10 +2241,16 @@ class IncrementalParser:
                             )
                             typed_f = True
                         else:
+                            at_eof_fast = False
+                            if tok_f in _EOF_KEYWORD_PREFIXES and buf[end_fast] in ("\n", "\r"):
+                                if _should_pause_eof_kw_prefix(buf, end_fast, eof):
+                                    self._pos = pos
+                                    return False
+                                at_eof_fast = _is_eof_tail(buf, end_fast, eof)
                             val_f, typed_f = _resolve_bareword(
                                 tok_f,
                                 emit_bareword=True,
-                                at_true_eof=False,
+                                at_true_eof=at_eof_fast,
                             )
                         pos = end_fast
                         if val_f is not _SENTINEL:
@@ -2248,10 +2296,15 @@ class IncrementalParser:
                     )
                     return False
                 if tok:
+                    if tok in _EOF_KEYWORD_PREFIXES and _should_pause_eof_kw_prefix(
+                        buf, new_pos, eof
+                    ):
+                        self._pos = pos
+                        return False
                     val, is_typed = _resolve_bareword(
                         tok,
                         emit_bareword=True,
-                        at_true_eof=(eof and new_pos >= n),
+                        at_true_eof=_is_eof_tail(buf, new_pos, eof),
                     )
                     pos = new_pos
                     if val is not _SENTINEL:
@@ -2350,10 +2403,15 @@ class IncrementalParser:
                     )
                     return False
                 if tok:
+                    if tok in _EOF_KEYWORD_PREFIXES and _should_pause_eof_kw_prefix(
+                        buf, new_pos, eof
+                    ):
+                        self._pos = pos
+                        return False
                     val, _ = _resolve_bareword(
                         tok,
                         emit_bareword=True,
-                        at_true_eof=(eof and new_pos >= n),
+                        at_true_eof=_is_eof_tail(buf, new_pos, eof),
                     )
                     pos = new_pos
                     if val is not _SENTINEL:

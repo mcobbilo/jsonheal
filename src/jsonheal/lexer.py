@@ -74,6 +74,7 @@ class StringScannerState:
     pending_star: bool = False
     cached_comment_end: int = -1
     cached_comment_nl_pos: int = -1
+    cached_line_nl: int = -1
 
     def current_text(self) -> str:
         """Return the decoded string accumulated so far."""
@@ -125,7 +126,18 @@ def _skip_ws_and_comments(
                 break
             nxt_ch = buf[idx + 1]
             if nxt_ch == "/":
-                nl = buf.find("\n", idx + 2)
+                search_from = idx + 2
+                if state is not None:
+                    cl = state.cached_line_nl
+                    if cl == -2:
+                        nl = -1
+                    elif cl >= search_from:
+                        nl = cl
+                    else:
+                        nl = buf.find("\n", search_from)
+                        state.cached_line_nl = -2 if nl == -1 else nl
+                else:
+                    nl = buf.find("\n", search_from)
                 if nl == -1:
                     if not eof:
                         return idx, saw_nl, WAIT_LINE_COMMENT

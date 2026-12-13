@@ -5,6 +5,7 @@ from __future__ import annotations
 import builtins
 import dataclasses
 import enum
+import importlib
 import sys
 import types
 import typing
@@ -488,6 +489,7 @@ def _safe_type_hints(cls: Any) -> dict[str, Any]:
     localns: dict[str, Any] = {}
     merged_ann: dict[str, Any] = {}
 
+    ann_mod = importlib.import_module("annotationlib") if sys.version_info >= (3, 14) else None
     mro = getattr(cls, "__mro__", None)
     bases: tuple[Any, ...] = tuple(reversed(mro)) if isinstance(mro, tuple) else (cls,)
     for base in bases:
@@ -499,19 +501,31 @@ def _safe_type_hints(cls: Any) -> dict[str, Any]:
             mod = sys.modules.get(mod_name)
             if mod is not None:
                 globalns.update(vars(mod))
-        raw_b_ann = getattr(base, "__annotations__", None)
+        raw_b_ann: Any = None
+        try:
+            if ann_mod is not None:
+                raw_b_ann = ann_mod.get_annotations(base, format=ann_mod.Format.FORWARDREF)
+            else:
+                raw_b_ann = getattr(base, "__annotations__", None)
+        except Exception:
+            raw_b_ann = None
         if isinstance(raw_b_ann, dict):
             merged_ann.update(raw_b_ann)
 
     resolved: dict[str, Any] = {}
     for fname, raw_ann in merged_ann.items():
-        if not isinstance(raw_ann, str):
+        if isinstance(raw_ann, typing.ForwardRef):
+            try:
+                resolved[fname] = eval(raw_ann.__forward_arg__, globalns, localns)
+            except Exception:
+                resolved[fname] = Any
+        elif not isinstance(raw_ann, str):
             resolved[fname] = raw_ann
-            continue
-        try:
-            resolved[fname] = eval(raw_ann, globalns, localns)
-        except Exception:
-            resolved[fname] = Any
+        else:
+            try:
+                resolved[fname] = eval(raw_ann, globalns, localns)
+            except Exception:
+                resolved[fname] = Any
     return resolved
 
 
@@ -570,7 +584,7 @@ def _compile_dataclass(cls: type[Any], seen: dict[type[Any], SchemaNode]) -> Sch
 def _compile_type(tp: Any, seen: dict[type[Any], SchemaNode]) -> SchemaNode:
     tp, _ = _unwrap_annotated_and_req(tp)
 
-    if tp is Any:
+    if tp is Any or isinstance(tp, typing.ForwardRef):
         return SchemaNode(kind="any", nullable=True)
     if tp is None or tp is type(None):
         return SchemaNode(kind="null", nullable=True)

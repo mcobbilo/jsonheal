@@ -9,10 +9,22 @@ import math
 from typing import Any
 
 from .errors import RepairError
-from .parser import parse_raw
+from .parser import _format_huge_int, _parse_huge_int, parse_raw
 from .schema import SchemaNode
 
 _SENTINEL = object()
+
+
+def _safe_repr(value: Any, limit: int = 80) -> str:
+    """Format value safely for error messages, bypassing 4300-digit int str limits."""
+    if isinstance(value, int) and not isinstance(value, bool) and value.bit_length() > 13000:
+        s = _format_huge_int(value)
+    else:
+        try:
+            s = repr(value)
+        except Exception:
+            return f"<{type(value).__name__}>"
+    return s if len(s) <= limit else s[:limit] + "..."
 
 _TRUE_STRINGS = frozenset({"true", "yes", "y", "1", "on"})
 _FALSE_STRINGS = frozenset({"false", "no", "n", "0", "off"})
@@ -288,7 +300,9 @@ def _fallback_on_unparseable(
     factory_memo: dict[int, Any] | None = None,
 ) -> Any:
     if strict:
-        raise RepairError(f"Cannot coerce value {value!r} to schema kind {node.kind!r}.")
+        raise RepairError(
+            f"Cannot coerce value {_safe_repr(value)} to schema kind {node.kind!r}."
+        )
     if node.nullable:
         return None
     if node.default_factory is not None:
@@ -316,9 +330,14 @@ def _try_coerce_integer(value: Any) -> int | object:
         try:
             return int(cleaned)
         except ValueError:
+            neg = cleaned[0] == "-"
+            digits = cleaned[1:] if cleaned[0] in ("+", "-") else cleaned
+            if len(digits) > 4000 and digits.isascii() and digits.isdigit():
+                parsed = _parse_huge_int(digits, neg=neg)
+                return parsed if isinstance(parsed, int) else _SENTINEL
             try:
                 fval = float(cleaned)
-            except ValueError:
+            except (ValueError, OverflowError):
                 return _SENTINEL
             if math.isnan(fval) or math.isinf(fval) or not fval.is_integer():
                 return _SENTINEL
@@ -649,7 +668,7 @@ def _heal_scalar(
         if value is None:
             return None
         if strict:
-            raise RepairError(f"Expected null, got {value!r}.")
+            raise RepairError(f"Expected null, got {_safe_repr(value)}.")
         return None if coerce_types else value
     if value is None:
         if node.nullable:
@@ -662,7 +681,7 @@ def _heal_scalar(
             raw_lit = value.value if isinstance(value, enum.Enum) else value
             if strict and not _exact_literal_match(raw_lit, node.literal_values)[0]:
                 raise RepairError(
-                    f"Value {value!r} not in allowed literals {node.literal_values!r}."
+                    f"Value {_safe_repr(value)} not in allowed literals {node.literal_values!r}."
                 )
             return raw_lit
         matched, coerced = _try_coerce_literal(value, node)
@@ -677,7 +696,9 @@ def _heal_scalar(
         )
     if not coerce_types:
         if strict and not _matches_exactly(value, node):
-            raise RepairError(f"Value {value!r} does not match {kind!r} in strict mode.")
+            raise RepairError(
+                f"Value {_safe_repr(value)} does not match {kind!r} in strict mode."
+            )
         return value
     if kind == "integer":
         res = _try_coerce_integer(value)
@@ -719,7 +740,9 @@ def _heal_scalar(
             return value
         if isinstance(value, bool):
             return "true" if value else "false"
-        if isinstance(value, (int, float)):
+        if isinstance(value, int):
+            return _format_huge_int(value) if value.bit_length() > 13000 else str(value)
+        if isinstance(value, float):
             return str(value)
         if strict:
             raise RepairError(f"Cannot coerce {type(value).__name__} to string in strict mode.")
@@ -787,7 +810,9 @@ def _heal_iterative(
                 continue
             if not coerce_types:
                 if strict:
-                    raise RepairError(f"Value {val!r} matches no union variant in strict mode.")
+                    raise RepairError(
+                        f"Value {_safe_repr(val)} matches no union variant in strict mode."
+                    )
                 parent[key] = val
                 continue
 
@@ -852,7 +877,9 @@ def _heal_iterative(
                 else:
                     parent[key] = coerced_val
             elif strict:
-                raise RepairError(f"Value {val!r} matches no union variant in strict mode.")
+                raise RepairError(
+                    f"Value {_safe_repr(val)} matches no union variant in strict mode."
+                )
             elif fill_defaults:
                 parent[key] = synthesize_default(node, factory_memo=factory_memo)
             else:
@@ -1180,7 +1207,9 @@ def _heal_union(
 
     if not coerce_types:
         if strict:
-            raise RepairError(f"Value {value!r} matches no union variant in strict mode.")
+            raise RepairError(
+                f"Value {_safe_repr(value)} matches no union variant in strict mode."
+            )
         return value
 
     # Object or double-encoded JSON object against object variants
@@ -1306,7 +1335,7 @@ def _heal_union(
             return healed
 
     if strict:
-        raise RepairError(f"Value {value!r} matches no union variant in strict mode.")
+        raise RepairError(f"Value {_safe_repr(value)} matches no union variant in strict mode.")
     if fill_defaults:
         return synthesize_default(node, factory_memo=factory_memo)
     return value
@@ -1498,7 +1527,7 @@ def _hydrate_iterative(
             if not isinstance(val, (dict, list, set)) and val in node.literal_enum_map:
                 parent[key] = node.literal_enum_map[val]
             elif strict:
-                raise RepairError(f"Invalid literal value {val!r}.")
+                raise RepairError(f"Invalid literal value {_safe_repr(val)}.")
             else:
                 parent[key] = val
             continue
@@ -1600,14 +1629,16 @@ def _hydrate_instance(
             return cls(value)
         except Exception as exc:
             if strict or not fill_defaults:
-                raise RepairError(f"Invalid value {value!r} for enum {cls.__name__}.") from exc
+                raise RepairError(
+                    f"Invalid value {_safe_repr(value)} for enum {cls.__name__}."
+                ) from exc
             return value
 
     if node.literal_enum_map is not None:
         if not isinstance(value, (dict, list, set)) and value in node.literal_enum_map:
             return node.literal_enum_map[value]
         if strict:
-            raise RepairError(f"Invalid literal value {value!r}.")
+            raise RepairError(f"Invalid literal value {_safe_repr(value)}.")
         return value
 
     if isinstance(cls, type) and dataclasses.is_dataclass(cls) and isinstance(value, dict):
