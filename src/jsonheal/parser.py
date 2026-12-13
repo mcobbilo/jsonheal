@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any, SupportsIndex
 
@@ -14,9 +14,14 @@ from .lexer import (
     CTX_OBJECT_KEY,
     CTX_OBJECT_VALUE,
     CTX_ROOT_PRIMITIVE,
+    MULTIWORD_WORD_RE,
     SCAN_PAUSED,
     UNQUOTED_KEY_RE,
     URL_TAIL_RE,
+    WAIT_BLOCK_COMMENT,
+    WAIT_LINE_COMMENT,
+    WAIT_NONE,
+    WAIT_WS,
     WS_RE,
     StringScannerState,
     _skip_horiz_ws,
@@ -92,168 +97,135 @@ _COMMENT_LINE = 1
 _COMMENT_BLOCK = 2
 
 
-class _CowDict(dict[str, Any]):
-    """Copy-on-write dict wrapper for closed off-spine streaming subtrees.
+def _unshare_child(val: Any) -> Any:
+    t = type(val)
+    if t is _CowDict and val._shared:
+        return _CowDict(val, src_id=val._src_id, shared=False)
+    if t is _CowList and val._shared:
+        return _CowList(val, src_id=val._src_id, shared=False)
+    return val
 
-    Behaves identically to built-in dict; if caller mutates a returned snapshot
-    in place, evicts itself and any closed ancestors from the snapshot cache so
-    subsequent feed() calls rebuild fresh copies from untouched parser state.
+
+class _CowDict(dict[str, Any]):
+    """Clone-on-Read copy-on-write dict for O(1) multi-snapshot isolation.
+
+    Closed off-spine subtrees are stored once with `_shared=True`. C-level readers
+    (`json.dumps`, `==`, `len`, key iteration) traverse the underlying C dict with
+    zero copying, while Python subscript/accessor lookups unshare along the accessed
+    path so mutating any earlier or later snapshot never aliases another snapshot
+    or internal parser state.
     """
 
-    __slots__ = ("_cache", "_evict_gen", "_parent", "_src_id")
+    __slots__ = ("_shared", "_src_id")
 
     def __init__(
         self,
-        data: dict[str, Any],
-        cache: dict[int, Any],
-        src_id: int,
-        evict_gen: list[int],
+        data: Any = (),
+        *,
+        src_id: int = 0,
+        shared: bool = False,
     ) -> None:
         super().__init__(data)
-        self._cache: dict[int, Any] | None = cache
         self._src_id = src_id
-        self._parent: Any = None
-        self._evict_gen = evict_gen
+        self._shared = shared
 
-    def _detach(self) -> None:
-        self._evict_gen[0] += 1
-        cur: Any = self
-        while cur is not None and cur._cache is not None:
-            cur._cache.pop(cur._src_id, None)
-            cur._cache = None
-            parent = cur._parent
-            cur._parent = None
-            cur = parent
+    def _unshare_all_children(self) -> None:
+        for k, v in super().items():
+            t = type(v)
+            if (t is _CowDict or t is _CowList) and v._shared:
+                super().__setitem__(k, t(v, src_id=v._src_id, shared=False))
 
-    def __setitem__(self, key: str, value: Any) -> None:
-        if self._cache is not None:
-            self._detach()
-        super().__setitem__(key, value)
+    def __getitem__(self, key: str) -> Any:
+        val = super().__getitem__(key)
+        t = type(val)
+        if (t is _CowDict or t is _CowList) and val._shared:
+            val = t(val, src_id=val._src_id, shared=False)
+            super().__setitem__(key, val)
+        return val
 
-    def __delitem__(self, key: str) -> None:
-        if self._cache is not None:
-            self._detach()
-        super().__delitem__(key)
-
-    def clear(self) -> None:
-        if self._cache is not None:
-            self._detach()
-        super().clear()
-
-    def pop(self, *args: Any) -> Any:
-        if self._cache is not None:
-            self._detach()
-        return super().pop(*args)
-
-    def popitem(self) -> tuple[str, Any]:
-        if self._cache is not None:
-            self._detach()
-        return super().popitem()
+    def get(self, key: str, default: Any = None) -> Any:
+        if key in self:
+            return self[key]
+        return default
 
     def setdefault(self, key: str, default: Any = None) -> Any:
-        if self._cache is not None:
-            self._detach()
-        return super().setdefault(key, default)
+        if key in self:
+            return self[key]
+        super().__setitem__(key, default)
+        return default
 
-    def update(self, *args: Any, **kwargs: Any) -> None:
-        if self._cache is not None:
-            self._detach()
-        super().update(*args, **kwargs)
+    def pop(self, *args: Any) -> Any:
+        return _unshare_child(super().pop(*args))
+
+    def popitem(self) -> tuple[str, Any]:
+        k, val = super().popitem()
+        return k, _unshare_child(val)
+
+    def values(self) -> Any:
+        self._unshare_all_children()
+        return super().values()
+
+    def items(self) -> Any:
+        self._unshare_all_children()
+        return super().items()
+
+    def copy(self) -> _CowDict:
+        return _CowDict(self, src_id=self._src_id, shared=False)
+
+    def __deepcopy__(self, memo: Any) -> Any:
+        return _clone_json(self)
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (dict, (), None, None, iter(super().items()))
 
 
 class _CowList(list[Any]):
-    """Copy-on-write list wrapper for closed off-spine streaming subtrees."""
+    """Clone-on-Read copy-on-write list for O(1) multi-snapshot isolation."""
 
-    __slots__ = ("_cache", "_evict_gen", "_parent", "_src_id")
+    __slots__ = ("_closed_len", "_shared", "_src_id")
 
     def __init__(
         self,
-        data: list[Any],
-        cache: dict[int, Any],
-        src_id: int,
-        evict_gen: list[int],
+        data: Any = (),
+        *,
+        src_id: int = 0,
+        shared: bool = False,
+        closed_len: int = 0,
     ) -> None:
         super().__init__(data)
-        self._cache: dict[int, Any] | None = cache
         self._src_id = src_id
-        self._parent: Any = None
-        self._evict_gen = evict_gen
+        self._shared = shared
+        self._closed_len = closed_len
 
-    def _detach(self) -> None:
-        self._evict_gen[0] += 1
-        cur: Any = self
-        while cur is not None and cur._cache is not None:
-            cur._cache.pop(cur._src_id, None)
-            cur._cache = None
-            parent = cur._parent
-            cur._parent = None
-            cur = parent
+    def __getitem__(self, index: SupportsIndex | slice) -> Any:
+        if isinstance(index, slice):
+            return [_unshare_child(x) for x in super().__getitem__(index)]
+        val = super().__getitem__(index)
+        t = type(val)
+        if (t is _CowDict or t is _CowList) and val._shared:
+            val = t(val, src_id=val._src_id, shared=False)
+            super().__setitem__(index, val)
+        return val
 
-    def __setitem__(self, index: Any, value: Any) -> None:
-        if self._cache is not None:
-            self._detach()
-        super().__setitem__(index, value)
-
-    def __delitem__(self, index: Any) -> None:
-        if self._cache is not None:
-            self._detach()
-        super().__delitem__(index)
-
-    def append(self, value: Any) -> None:
-        if self._cache is not None:
-            self._detach()
-        super().append(value)
-
-    def extend(self, iterable: Any) -> None:
-        if self._cache is not None:
-            self._detach()
-        super().extend(iterable)
-
-    def insert(self, index: SupportsIndex, value: Any) -> None:
-        if self._cache is not None:
-            self._detach()
-        super().insert(index, value)
+    def __iter__(self) -> Iterator[Any]:
+        for i in range(len(self)):
+            yield self[i]
 
     def pop(self, index: SupportsIndex = -1) -> Any:
-        if self._cache is not None:
-            self._detach()
-        return super().pop(index)
+        return _unshare_child(super().pop(index))
 
-    def remove(self, value: Any) -> None:
-        if self._cache is not None:
-            self._detach()
-        super().remove(value)
+    def copy(self) -> _CowList:
+        return _CowList(self, src_id=self._src_id, shared=False)
 
-    def clear(self) -> None:
-        if self._cache is not None:
-            self._detach()
-        super().clear()
+    def __deepcopy__(self, memo: Any) -> Any:
+        return _clone_json(self)
 
-    def sort(self, *args: Any, **kwargs: Any) -> None:
-        if self._cache is not None:
-            self._detach()
-        super().sort(*args, **kwargs)
-
-    def reverse(self) -> None:
-        if self._cache is not None:
-            self._detach()
-        super().reverse()
-
-    def __iadd__(self, other: Iterable[Any]) -> _CowList:  # type: ignore[misc]
-        if self._cache is not None:
-            self._detach()
-        super().__iadd__(other)
-        return self
-
-    def __imul__(self, other: SupportsIndex) -> _CowList:
-        if self._cache is not None:
-            self._detach()
-        super().__imul__(other)
-        return self
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (list, (), None, iter(super().__iter__()))
 
 
-def _get_cow_snapshot(root: Any, cache: dict[int, Any], evict_gen: list[int]) -> Any:
-    """Iteratively build or fetch cached _CowDict/_CowList for a closed subtree."""
+def _get_cow_snapshot(root: Any, cache: dict[int, Any]) -> Any:
+    """Iteratively build or fetch cached shared _CowDict/_CowList for a closed subtree."""
     rt = type(root)
     if rt is not dict and rt is not list:
         return root
@@ -262,7 +234,6 @@ def _get_cow_snapshot(root: Any, cache: dict[int, Any], evict_gen: list[int]) ->
     if cached is not None:
         return cached
 
-    # Post-order iterative build for uncached closed containers
     post_stack: list[tuple[Any, bool]] = [(root, False)]
     while post_stack:
         cur, visited = post_stack.pop()
@@ -286,23 +257,68 @@ def _get_cow_snapshot(root: Any, cache: dict[int, Any], evict_gen: list[int]) ->
                     k: (cache[id(v)] if type(v) in (dict, list) else v)
                     for k, v in cur.items()
                 }
-                cow_d = _CowDict(d_copy, cache, cid, evict_gen)
-                for v in d_copy.values():
-                    if type(v) in (_CowDict, _CowList):
-                        v._parent = cow_d
-                cache[cid] = cow_d
+                cache[cid] = _CowDict(d_copy, src_id=cid, shared=True)
             else:
                 l_copy = [
                     (cache[id(v)] if type(v) in (dict, list) else v)
                     for v in cur
                 ]
-                cow_l = _CowList(l_copy, cache, cid, evict_gen)
-                for v in l_copy:
-                    if type(v) in (_CowDict, _CowList):
-                        v._parent = cow_l
-                cache[cid] = cow_l
+                cache[cid] = _CowList(l_copy, src_id=cid, shared=True)
 
     return cache[rid]
+
+
+def _wrap_shared_healed(root: Any, src_id: int) -> Any:
+    """Wrap a healed subtree in _CowDict/_CowList for StreamRepairer isolation."""
+    if src_id == 0:
+        if type(root) is dict:
+            return _CowDict(root, shared=False)
+        if type(root) is list:
+            return _CowList(root, shared=False)
+        return root
+    rt = type(root)
+    if (rt is _CowDict or rt is _CowList) and root._shared:
+        return root
+    if not isinstance(root, (dict, list)):
+        return root
+
+    local_map: dict[int, Any] = {}
+    post_stack: list[tuple[Any, bool]] = [(root, False)]
+    while post_stack:
+        cur, visited = post_stack.pop()
+        cid = id(cur)
+        if cid in local_map:
+            continue
+        ct = type(cur)
+        if (ct is _CowDict or ct is _CowList) and cur._shared:
+            local_map[cid] = cur
+            continue
+        if not visited:
+            post_stack.append((cur, True))
+            if isinstance(cur, dict):
+                for v in cur.values():
+                    if isinstance(v, (dict, list)) and id(v) not in local_map:
+                        post_stack.append((v, False))
+            else:
+                for v in cur:
+                    if isinstance(v, (dict, list)) and id(v) not in local_map:
+                        post_stack.append((v, False))
+        else:
+            tag_id = src_id if cur is root else 0
+            if isinstance(cur, dict):
+                d_copy = {
+                    k: (local_map[id(v)] if isinstance(v, (dict, list)) else v)
+                    for k, v in cur.items()
+                }
+                local_map[cid] = _CowDict(d_copy, src_id=tag_id, shared=True)
+            else:
+                l_copy = [
+                    (local_map[id(v)] if isinstance(v, (dict, list)) else v)
+                    for v in cur
+                ]
+                local_map[cid] = _CowList(l_copy, src_id=tag_id, shared=True)
+
+    return local_map[id(root)]
 
 
 @dataclass(slots=True)
@@ -312,20 +328,21 @@ class ContainerFrame:
     kind: int
     container: Any
     state: int
+    is_tuple: bool = False
     pending_key: str | None = None
     pending_key_quoted: bool = False
     attached_key: str | None = None
     snap_mirror: Any = None
     snap_synced: int = 0
-    snap_gen: int = -1
+    dirty_keys: list[str] | None = None
 
 
 def _clone_json_iterative(root: Any) -> Any:
-    """Iterative deep-cloner for deeply nested JSON structures (>= 180 levels)."""
-    if type(root) is dict:
+    """Iterative deep-cloner to plain dict/list for deeply nested structures (>= 180 levels)."""
+    if isinstance(root, dict):
         out: Any = {}
         work: list[tuple[Any, Any]] = [(root, out)]
-    elif type(root) is list:
+    elif isinstance(root, list):
         out = []
         work = [(root, out)]
     else:
@@ -333,14 +350,13 @@ def _clone_json_iterative(root: Any) -> Any:
 
     while work:
         src, dst = work.pop()
-        if type(src) is dict:
+        if isinstance(src, dict):
             for k, v in src.items():
-                tv = type(v)
-                if tv is dict:
+                if isinstance(v, dict):
                     child: Any = {}
                     dst[k] = child
                     work.append((v, child))
-                elif tv is list:
+                elif isinstance(v, list):
                     child = []
                     dst[k] = child
                     work.append((v, child))
@@ -348,12 +364,11 @@ def _clone_json_iterative(root: Any) -> Any:
                     dst[k] = v
         else:
             for v in src:
-                tv = type(v)
-                if tv is dict:
+                if isinstance(v, dict):
                     child = {}
                     dst.append(child)
                     work.append((v, child))
-                elif tv is list:
+                elif isinstance(v, list):
                     child = []
                     dst.append(child)
                     work.append((v, child))
@@ -363,22 +378,21 @@ def _clone_json_iterative(root: Any) -> Any:
 
 
 def _clone_json(val: Any, depth: int = 0) -> Any:
-    """Fast structural copy of JSON dicts/lists skipping function calls on primitive leaves."""
-    t = type(val)
-    if t is dict:
+    """Fast structural copy converting dicts/lists (including CoW views) to plain dict/list."""
+    if isinstance(val, dict):
         if depth >= 180:
             return _clone_json_iterative(val)
         nd = depth + 1
         return {
-            k: (_clone_json(v, nd) if type(v) in (dict, list) else v)
+            k: (_clone_json(v, nd) if isinstance(v, (dict, list)) else v)
             for k, v in val.items()
         }
-    if t is list:
+    if isinstance(val, list):
         if depth >= 180:
             return _clone_json_iterative(val)
         nd = depth + 1
         return [
-            (_clone_json(x, nd) if type(x) in (dict, list) else x)
+            (_clone_json(x, nd) if isinstance(x, (dict, list)) else x)
             for x in val
         ]
     return val
@@ -388,7 +402,10 @@ def _parse_number_token(tok: str) -> int | float | object:
     """Parse an LLM-formatted number token. Returns _SENTINEL if not a number."""
     if not tok:
         return _SENTINEL
-    if tok.isascii() and tok.isdigit():
+    c0 = tok[0]
+    if c0 not in "0123456789+-.":
+        return _SENTINEL
+    if "0" <= c0 <= "9" and tok.isascii() and tok.isdigit():
         try:
             return int(tok)
         except ValueError:
@@ -488,49 +505,49 @@ def _scan_value_token(
     *,
     allow_multiword: bool,
     eof: bool,
-) -> tuple[str | None, int]:
+) -> tuple[str | None, int, bool]:
     """Chunk-invariant scanner for numbers, keywords, unquoted URLs, and multi-word values.
 
-    Returns (token_str, new_pos), or (None, pos) when more input is required.
+    Returns (token_str, new_pos, pure_bareword_pause).
     """
     n = len(buf)
     m1 = BAREWORD_RE.match(buf, pos)
     if m1 is None:
-        return "", pos
+        return "", pos, False
 
     end1 = m1.end()
     if end1 >= n:
         if not eof:
-            return None, pos
-        return buf[pos:end1], end1
+            return None, pos, True
+        return buf[pos:end1], end1, False
 
     # Check URI scheme continuation: e.g. https://example.com/a?x=1
     if buf[end1] == ":":
         rem_after_colon = n - (end1 + 1)
         if rem_after_colon == 0:
             if not eof:
-                return None, pos
+                return None, pos, False
         elif rem_after_colon == 1:
             if buf[end1 + 1] == "/" and not eof:
-                return None, pos
+                return None, pos, False
         elif buf[end1 + 1 : end1 + 3] == "//":
             m_url = URL_TAIL_RE.match(buf, end1 + 3)
             url_end = m_url.end() if m_url is not None else (end1 + 3)
             if url_end >= n and not eof:
-                return None, pos
-            return buf[pos:url_end], url_end
+                return None, pos, False
+            return buf[pos:url_end], url_end, False
 
     if buf[end1] not in (" ", "\t"):
-        return buf[pos:end1], end1
+        return buf[pos:end1], end1, False
 
     w1 = buf[pos:end1]
     if not allow_multiword or (end1 - pos) >= 256:
-        return w1, end1
+        return w1, end1, False
 
     if w1 in _EXACT_KEYWORDS or _parse_number_token(w1) is not _SENTINEL:
-        return w1, end1
+        return w1, end1, False
 
-    # Multi-word unquoted object value (e.g. {color: dark red, size: 2}) vs
+    # Multi-word unquoted object value (e.g. {note: version 1.2.3, ok: true}) vs
     # missing-comma next key (e.g. {a: foo b: bar}).
     cur_end = end1
     while (cur_end - pos) < 256:
@@ -539,28 +556,48 @@ def _scan_value_token(
             break
         if ws_end >= n:
             if not eof:
-                return None, pos
+                return None, pos, False
             break
         if buf[ws_end] == "/":
             if ws_end + 1 >= n and not eof:
-                return None, pos
+                return None, pos, False
             break
-        m2 = UNQUOTED_KEY_RE.match(buf, ws_end)
-        if m2 is None:
-            break
-        if m2.end() >= n and not eof:
-            return None, pos
-        after, _, need_more = _skip_ws_and_comments(buf, m2.end(), eof)
-        if need_more:
-            return None, pos
-        if after >= n and not eof:
-            return None, pos
-        if after < n and buf[after] == ":":
-            # m2 is the next object key (missing comma) -> stop before ws_end
-            break
-        cur_end = m2.end()
 
-    return buf[pos:cur_end], cur_end
+        mk = UNQUOTED_KEY_RE.match(buf, ws_end)
+        if mk is not None:
+            if mk.end() >= n and not eof:
+                return None, pos, False
+            after, _, wait_r = _skip_ws_and_comments(buf, mk.end(), eof)
+            if wait_r:
+                return None, pos, False
+            if after >= n and not eof:
+                return None, pos, False
+            if after < n and buf[after] == ":":
+                # Check embedded URI scheme like {msg: visit https://x.com, ok: true}
+                if after == mk.end():
+                    rem_c = n - (after + 1)
+                    if rem_c == 0 and not eof:
+                        return None, pos, False
+                    if rem_c == 1 and buf[after + 1] == "/" and not eof:
+                        return None, pos, False
+                    if buf[after + 1 : after + 3] == "//":
+                        m_u2 = URL_TAIL_RE.match(buf, after + 3)
+                        u2_end = m_u2.end() if m_u2 is not None else (after + 3)
+                        if u2_end >= n and not eof:
+                            return None, pos, False
+                        cur_end = u2_end
+                        continue
+                # mk is the next object key (missing comma) -> stop before ws_end
+                break
+
+        mw = MULTIWORD_WORD_RE.match(buf, ws_end)
+        if mw is None:
+            break
+        if mw.end() >= n and not eof:
+            return None, pos, False
+        cur_end = mw.end()
+
+    return buf[pos:cur_end], cur_end, False
 
 
 class IncrementalParser:
@@ -572,10 +609,11 @@ class IncrementalParser:
         "_buf",
         "_closed_snap_cache",
         "_comment_mode",
-        "_evict_gen",
         "_in_fence",
         "_obj_depth",
         "_parsing_root_primitive",
+        "_pending_bw",
+        "_pending_bw_len",
         "_phase",
         "_pos",
         "_root",
@@ -587,6 +625,8 @@ class IncrementalParser:
         "_saw_leading_prose",
         "_saw_strong_kv",
         "_stack",
+        "_tuple_depth",
+        "_waiting_bw",
     )
 
     def __init__(self, *, root_hint: str | None = None) -> None:
@@ -610,10 +650,13 @@ class IncrementalParser:
         self._stack: list[ContainerFrame] = []
         self._obj_depth = 0
         self._arr_depth = 0
+        self._tuple_depth = 0
         self._active_string: StringScannerState | None = None
         self._parsing_root_primitive = False
         self._closed_snap_cache: dict[int, Any] = {}
-        self._evict_gen: list[int] = [0]
+        self._waiting_bw = False
+        self._pending_bw: list[str] = []
+        self._pending_bw_len = 0
 
     def reset(self) -> None:
         """Reset all parser state for reuse."""
@@ -632,10 +675,13 @@ class IncrementalParser:
         self._stack.clear()
         self._obj_depth = 0
         self._arr_depth = 0
+        self._tuple_depth = 0
         self._active_string = None
         self._parsing_root_primitive = False
         self._closed_snap_cache.clear()
-        self._evict_gen[0] = 0
+        self._waiting_bw = False
+        self._pending_bw.clear()
+        self._pending_bw_len = 0
 
     def _compact_buffer(self) -> None:
         if self._pos > 0:
@@ -677,21 +723,50 @@ class IncrementalParser:
             return
 
         active_str = self._active_string
-        if active_str is not None and active_str.waiting_post_quote_ws:
-            if not eof and chunk and WS_RE.fullmatch(chunk) is not None:
-                # O(1) lossless buffering of arbitrarily long whitespace runs after a paused quote
-                active_str.pending_ws.append(chunk)
-                return
+        if active_str is not None and active_str.waiting_mode != WAIT_NONE:
+            wmode = active_str.waiting_mode
+            if not eof and chunk:
+                if wmode == WAIT_WS and WS_RE.fullmatch(chunk) is not None:
+                    active_str.pending_ws.append(chunk)
+                    return
+                if wmode == WAIT_LINE_COMMENT and "\n" not in chunk:
+                    active_str.pending_ws.append(chunk)
+                    return
+                if wmode == WAIT_BLOCK_COMMENT:
+                    crosses = active_str.pending_star and chunk[0] == "/"
+                    if not crosses and "*/" not in chunk:
+                        active_str.pending_ws.append(chunk)
+                        active_str.pending_star = chunk.endswith("*")
+                        return
             if active_str.pending_ws:
                 ws_tail = "".join(active_str.pending_ws)
                 active_str.pending_ws.clear()
-                active_str.waiting_post_quote_ws = False
+                active_str.waiting_mode = WAIT_NONE
+                active_str.pending_star = False
                 base = "" if self._pos >= len(self._buf) else self._buf[self._pos :]
                 self._buf = base + ws_tail + chunk
                 self._pos = 0
                 chunk = ""
             else:
-                active_str.waiting_post_quote_ws = False
+                active_str.waiting_mode = WAIT_NONE
+                active_str.pending_star = False
+
+        if self._waiting_bw:
+            if not eof and chunk and BAREWORD_RE.fullmatch(chunk) is not None:
+                self._pending_bw.append(chunk)
+                self._pending_bw_len += len(chunk)
+                return
+            if self._pending_bw:
+                bw_tail = "".join(self._pending_bw)
+                self._pending_bw.clear()
+                self._pending_bw_len = 0
+                self._waiting_bw = False
+                base = "" if self._pos >= len(self._buf) else self._buf[self._pos :]
+                self._buf = base + bw_tail + chunk
+                self._pos = 0
+                chunk = ""
+            else:
+                self._waiting_bw = False
 
         if chunk:
             if self._pos >= len(self._buf):
@@ -746,6 +821,7 @@ class IncrementalParser:
         if self._phase == _PHASE_POST_PRIMITIVE_SCAN and self._saved_primitive is not _SENTINEL:
             self._root = self._saved_primitive
             self._saved_primitive = _SENTINEL
+            self._saved_candidate = _SENTINEL
             self._stack.clear()
             self._phase = _PHASE_DONE
             return
@@ -765,10 +841,8 @@ class IncrementalParser:
         self._phase = _PHASE_DONE
 
     def _spine_snapshot(self, inflight: Any) -> Any:
-        """Clone only the active open spine in O(depth) Python work using incremental C copies."""
+        """Clone only the active open spine in O(depth) using Clone-on-Read CoW subtrees."""
         cache = self._closed_snap_cache
-        evict_gen = self._evict_gen
-        cur_gen = evict_gen[0]
         stack = self._stack
         depth = len(stack)
 
@@ -781,52 +855,37 @@ class IncrementalParser:
 
             if frame.kind == _KIND_OBJECT:
                 ak = frame.attached_key if has_open_child else None
-                open_in_src = has_open_child and ak in src and src[ak] is open_child_obj
-                closed_target = len(src) - (1 if open_in_src else 0)
-                if (
-                    frame.snap_mirror is None
-                    or frame.snap_gen != cur_gen
-                    or frame.snap_synced > closed_target
-                ):
+                if frame.snap_mirror is None:
                     mirror_d: dict[str, Any] = {}
                     for k, v in src.items():
                         if has_open_child and k == ak and v is open_child_obj:
-                            continue
-                        mirror_d[k] = (
-                            _get_cow_snapshot(v, cache, evict_gen)
-                            if type(v) in (dict, list)
-                            else v
-                        )
-                    frame.snap_mirror = mirror_d
-                    frame.snap_synced = len(mirror_d)
-                    frame.snap_gen = cur_gen
-                elif frame.snap_synced < closed_target:
-                    mirror_d = frame.snap_mirror
-                    for k, v in src.items():
-                        if has_open_child and k == ak and v is open_child_obj:
-                            continue
-                        if k not in mirror_d:
+                            mirror_d[k] = None
+                        else:
                             mirror_d[k] = (
-                                _get_cow_snapshot(v, cache, evict_gen)
+                                _get_cow_snapshot(v, cache)
                                 if type(v) in (dict, list)
                                 else v
                             )
-                    frame.snap_synced = len(mirror_d)
+                    frame.snap_mirror = mirror_d
+                    if frame.dirty_keys is not None:
+                        frame.dirty_keys.clear()
+                else:
+                    mirror_d = frame.snap_mirror
+                    if frame.dirty_keys:
+                        for dk in frame.dirty_keys:
+                            if dk in src:
+                                dv = src[dk]
+                                if has_open_child and dk == ak and dv is open_child_obj:
+                                    mirror_d[dk] = None
+                                else:
+                                    mirror_d[dk] = (
+                                        _get_cow_snapshot(dv, cache)
+                                        if type(dv) in (dict, list)
+                                        else dv
+                                    )
+                        frame.dirty_keys.clear()
 
-                if (
-                    not has_open_child
-                    and frame.attached_key is not None
-                    and frame.attached_key in src
-                ):
-                    lak = frame.attached_key
-                    lv = src[lak]
-                    frame.snap_mirror[lak] = (
-                        _get_cow_snapshot(lv, cache, evict_gen)
-                        if type(lv) in (dict, list)
-                        else lv
-                    )
-
-                d_out: dict[str, Any] = frame.snap_mirror.copy()
+                d_out = _CowDict(mirror_d, shared=False)
                 if has_open_child and ak is not None and child_clone is not _SENTINEL:
                     d_out[ak] = child_clone
                 if idx == depth - 1 and inflight is not _SENTINEL and frame.pending_key is not None:
@@ -835,10 +894,10 @@ class IncrementalParser:
             else:
                 open_last = has_open_child and bool(src) and src[-1] is open_child_obj
                 closed_len = len(src) - (1 if open_last else 0)
-                if frame.snap_mirror is None or frame.snap_gen != cur_gen:
+                if frame.snap_mirror is None:
                     mirror_l = [
                         (
-                            _get_cow_snapshot(src[j], cache, evict_gen)
+                            _get_cow_snapshot(src[j], cache)
                             if type(src[j]) in (dict, list)
                             else src[j]
                         )
@@ -846,19 +905,23 @@ class IncrementalParser:
                     ]
                     frame.snap_mirror = mirror_l
                     frame.snap_synced = closed_len
-                    frame.snap_gen = cur_gen
                 elif frame.snap_synced < closed_len:
                     mirror_l = frame.snap_mirror
                     for j in range(frame.snap_synced, closed_len):
                         vj = src[j]
                         mirror_l.append(
-                            _get_cow_snapshot(vj, cache, evict_gen)
+                            _get_cow_snapshot(vj, cache)
                             if type(vj) in (dict, list)
                             else vj
                         )
                     frame.snap_synced = closed_len
 
-                l_out: list[Any] = frame.snap_mirror.copy()
+                l_out = _CowList(
+                    frame.snap_mirror,
+                    src_id=-id(frame),
+                    shared=False,
+                    closed_len=closed_len,
+                )
                 if has_open_child and child_clone is not _SENTINEL:
                     l_out.append(child_clone)
                 if idx == depth - 1 and inflight is not _SENTINEL:
@@ -874,37 +937,26 @@ class IncrementalParser:
                 return None
             rt = type(self._root)
             if rt is dict:
-                cow = _get_cow_snapshot(self._root, self._closed_snap_cache, self._evict_gen)
-                return dict(cow)
+                cow = _get_cow_snapshot(self._root, self._closed_snap_cache)
+                return _CowDict(cow, src_id=cow._src_id, shared=False)
             if rt is list:
-                cow = _get_cow_snapshot(self._root, self._closed_snap_cache, self._evict_gen)
-                return list(cow)
+                cow = _get_cow_snapshot(self._root, self._closed_snap_cache)
+                return _CowList(cow, src_id=cow._src_id, shared=False)
             return self._root
 
-        if (
-            self._phase in (_PHASE_POST_CANDIDATE_SCAN, _PHASE_SPECULATIVE_JSON)
-            and self._saved_candidate is not _SENTINEL
-        ):
+        if self._root is _SENTINEL and self._saved_candidate is not _SENTINEL:
             sc = self._saved_candidate
             if type(sc) is dict:
-                return dict(_get_cow_snapshot(sc, self._closed_snap_cache, self._evict_gen))
+                cow_sc = _get_cow_snapshot(sc, self._closed_snap_cache)
+                return _CowDict(cow_sc, src_id=cow_sc._src_id, shared=False)
             if type(sc) is list:
-                return list(_get_cow_snapshot(sc, self._closed_snap_cache, self._evict_gen))
+                cow_sc = _get_cow_snapshot(sc, self._closed_snap_cache)
+                return _CowList(cow_sc, src_id=cow_sc._src_id, shared=False)
             return sc
 
-        if self._phase == _PHASE_POST_PRIMITIVE_SCAN:
-            if self._saved_primitive is not _SENTINEL:
-                return _clone_json(self._saved_primitive)
-            return None
-
         if self._root is _SENTINEL:
-            if self._active_string is not None and self._parsing_root_primitive:
-                return self._active_string.current_text()
-            if self._parsing_root_primitive and self._pos < len(self._buf):
-                m = BAREWORD_RE.match(self._buf, self._pos)
-                if m is not None:
-                    val = _resolve_root_bareword(m.group(0), at_true_eof=False)
-                    return None if val is _SENTINEL else val
+            # Hold unconfirmed root primitives until fence closure or finalize()
+            # so leading prose words/numbers never emit false root types or regress to None.
             return None
 
         # Attach any in-flight value without emitting phantom incomplete keys
@@ -915,13 +967,28 @@ class IncrementalParser:
         elif self._stack and self._comment_mode == _COMMENT_NONE and self._pos < len(self._buf):
             top = self._stack[-1]
             if top.state in (_OBJ_EXPECT_VALUE, _ARR_EXPECT_VALUE_OR_END):
-                m = BAREWORD_RE.match(self._buf, self._pos)
-                if m is not None:
-                    inflight, _ = _resolve_bareword(m.group(0), allow_eof_prefix=False)
+                c0 = self._buf[self._pos]
+                total_rem = (len(self._buf) - self._pos) + self._pending_bw_len
+                if c0 in "0123456789+-." or total_rem <= 12:
+                    if self._pending_bw:
+                        self._buf = self._buf[self._pos :] + "".join(self._pending_bw)
+                        self._pending_bw.clear()
+                        self._pending_bw_len = 0
+                        self._pos = 0
+                    m = BAREWORD_RE.match(self._buf, self._pos)
+                    if m is not None:
+                        inflight, _ = _resolve_bareword(m.group(0), allow_eof_prefix=False)
 
         if self._stack:
             return self._spine_snapshot(inflight)
-        return _clone_json(self._root)
+        rt_cur = type(self._root)
+        if rt_cur is dict:
+            cow_r = _get_cow_snapshot(self._root, self._closed_snap_cache)
+            return _CowDict(cow_r, src_id=cow_r._src_id, shared=False)
+        if rt_cur is list:
+            cow_r = _get_cow_snapshot(self._root, self._closed_snap_cache)
+            return _CowList(cow_r, src_id=cow_r._src_id, shared=False)
+        return self._root
 
     def result(self, *, strict: bool = False) -> tuple[bool, Any]:
         """Return (found_json, final_value). Raises RepairError if strict and not found."""
@@ -952,9 +1019,31 @@ class IncrementalParser:
         self._closed_snap_cache.clear()
         self._obj_depth = 1 if ch == "{" else 0
         self._arr_depth = 1 if ch != "{" else 0
+        self._tuple_depth = 0
         self._saw_kv_pair = False
         self._saw_strong_kv = False
         self._phase = _PHASE_SPECULATIVE_JSON if speculative else _PHASE_IN_JSON
+
+    def _pop_top_frame(self) -> ContainerFrame:
+        top = self._stack.pop()
+        if top.kind == _KIND_OBJECT:
+            self._obj_depth -= 1
+        else:
+            self._arr_depth -= 1
+            if top.is_tuple:
+                self._tuple_depth -= 1
+        if self._stack:
+            parent = self._stack[-1]
+            if (
+                parent.kind == _KIND_OBJECT
+                and parent.snap_mirror is not None
+                and parent.attached_key is not None
+            ):
+                if parent.dirty_keys is None:
+                    parent.dirty_keys = [parent.attached_key]
+                else:
+                    parent.dirty_keys.append(parent.attached_key)
+        return top
 
     def _step_skip_fence(self, eof: bool) -> bool:
         buf = self._buf
@@ -983,7 +1072,6 @@ class IncrementalParser:
             return False, False
 
         if self._in_fence:
-            # Closing ``` of a demoted fence
             self._in_fence = False
             self._pos += 3
             return True, False
@@ -991,17 +1079,27 @@ class IncrementalParser:
         nl_idx = buf.find("\n", self._pos + 3)
         if nl_idx == -1:
             if not eof:
-                if n - self._pos > 32:
-                    # Cap unclosed fence tag buffer to O(1) bytes while waiting for newline
-                    self._buf = "```other"
-                    self._pos = 0
+                if n - self._pos > 64:
+                    raw_hdr = buf[self._pos + 3 : n]
+                    stripped_hdr = raw_hdr.lstrip(" \t\r")
+                    if not stripped_hdr:
+                        self._buf = "``` "
+                        self._pos = 0
+                    elif any(ws in stripped_hdr for ws in (" ", "\t", "\r")):
+                        first_tok = stripped_hdr.split(None, 1)[0][:16]
+                        self._buf = f"```{first_tok} "
+                        self._pos = 0
+                    elif len(stripped_hdr) > 32:
+                        self._buf = "```other "
+                        self._pos = 0
                 return False, False
             self._pos = n
             return False, False
 
-        tag = buf[self._pos + 3 : nl_idx].strip().lower()
-        after, _, need_more = _skip_ws_and_comments(buf, nl_idx + 1, eof)
-        if need_more:
+        raw_info = buf[self._pos + 3 : nl_idx].strip()
+        tag = raw_info.split(None, 1)[0].lower() if raw_info else ""
+        after, _, wait_r = _skip_ws_and_comments(buf, nl_idx + 1, eof)
+        if wait_r:
             return False, False
         if after >= n:
             if not eof:
@@ -1144,6 +1242,7 @@ class IncrementalParser:
             if buf.startswith("```", self._pos):
                 self._root = self._saved_primitive
                 self._saved_primitive = _SENTINEL
+                self._saved_candidate = _SENTINEL
                 self._phase = _PHASE_DONE
                 return False
             if n - self._pos < 3 and "```".startswith(buf[self._pos : n]) and not eof:
@@ -1185,7 +1284,7 @@ class IncrementalParser:
 
             if ch == "`":
                 progressed, entered = self._handle_fence_at_pos(eof)
-                if entered:
+                if entered and self._root is not _SENTINEL:
                     self._saved_candidate = _SENTINEL
                 return progressed
 
@@ -1223,8 +1322,14 @@ class IncrementalParser:
         top = self._stack[-1]
         if top.kind == _KIND_OBJECT:
             if top.pending_key is not None:
-                top.container[top.pending_key] = value
-                top.attached_key = top.pending_key
+                pk = top.pending_key
+                top.container[pk] = value
+                top.attached_key = pk
+                if top.snap_mirror is not None:
+                    if top.dirty_keys is None:
+                        top.dirty_keys = [pk]
+                    else:
+                        top.dirty_keys.append(pk)
                 if strong or top.pending_key_quoted:
                     self._saw_strong_kv = True
                     if self._phase == _PHASE_SPECULATIVE_JSON:
@@ -1249,14 +1354,18 @@ class IncrementalParser:
             self._obj_depth += 1
         else:
             child = []
+            is_tup = ch == "("
             new_frame = ContainerFrame(
                 kind=_KIND_ARRAY,
                 container=child,
                 state=_ARR_EXPECT_VALUE_OR_END,
+                is_tuple=is_tup,
             )
             self._attach_value(child, strong=True)
             self._stack.append(new_frame)
             self._arr_depth += 1
+            if is_tup:
+                self._tuple_depth += 1
 
     def _handle_root_closed(self) -> None:
         if self._phase == _PHASE_SPECULATIVE_JSON:
@@ -1279,54 +1388,55 @@ class IncrementalParser:
             self._root = _SENTINEL
             self._phase = _PHASE_POST_CANDIDATE_SCAN
 
+    def _finish_frame_close(self) -> None:
+        if self._stack:
+            parent = self._stack[-1]
+            parent.state = (
+                _OBJ_AFTER_VALUE if parent.kind == _KIND_OBJECT else _ARR_AFTER_VALUE
+            )
+        else:
+            self._handle_root_closed()
+
     def _handle_closer(self, closer: str, eof: bool) -> bool:
         """Close current frame (or matching ancestor on mismatch). False -> paused."""
-        desired = _KIND_OBJECT if closer == "}" else _KIND_ARRAY
         top = self._stack[-1]
+        if closer == ")":
+            top_matches = top.kind == _KIND_ARRAY and top.is_tuple
+        elif closer == "}":
+            top_matches = top.kind == _KIND_OBJECT
+        else:
+            top_matches = top.kind == _KIND_ARRAY
 
-        if top.kind == desired:
+        if top_matches:
             self._pos += 1
-            self._stack.pop()
-            if top.kind == _KIND_OBJECT:
-                self._obj_depth -= 1
-            else:
-                self._arr_depth -= 1
-            if self._stack:
-                parent = self._stack[-1]
-                parent.state = (
-                    _OBJ_AFTER_VALUE if parent.kind == _KIND_OBJECT else _ARR_AFTER_VALUE
-                )
-            else:
-                self._handle_root_closed()
+            self._pop_top_frame()
+            self._finish_frame_close()
             return True
 
         match_idx = -1
         for i in range(len(self._stack) - 2, -1, -1):
-            if self._stack[i].kind == desired:
+            fr = self._stack[i]
+            if closer == ")":
+                ok = fr.kind == _KIND_ARRAY and fr.is_tuple
+            elif closer == "}":
+                ok = fr.kind == _KIND_OBJECT
+            else:
+                ok = fr.kind == _KIND_ARRAY
+            if ok:
                 match_idx = i
                 break
 
         if match_idx == -1:
             self._pos += 1
-            self._stack.pop()
-            if top.kind == _KIND_OBJECT:
-                self._obj_depth -= 1
-            else:
-                self._arr_depth -= 1
-            if self._stack:
-                parent = self._stack[-1]
-                parent.state = (
-                    _OBJ_AFTER_VALUE if parent.kind == _KIND_OBJECT else _ARR_AFTER_VALUE
-                )
-            else:
-                self._handle_root_closed()
+            self._pop_top_frame()
+            self._finish_frame_close()
             return True
 
         # Peek past closer deterministically (pause if buffer ends before deciding!)
         buf = self._buf
         n = len(buf)
-        after, _, need_more = _skip_ws_and_comments(buf, self._pos + 1, eof)
-        if need_more:
+        after, _, wait_r = _skip_ws_and_comments(buf, self._pos + 1, eof)
+        if wait_r:
             return False
         if after >= n and not eof:
             return False
@@ -1336,8 +1446,8 @@ class IncrementalParser:
             parent_below = self._stack[-2]
             if parent_below.kind == _KIND_OBJECT:
                 if nxt_ch == ",":
-                    after2, _, nm2 = _skip_ws_and_comments(buf, after + 1, eof)
-                    if nm2:
+                    after2, _, wr2 = _skip_ws_and_comments(buf, after + 1, eof)
+                    if wr2:
                         return False
                     if after2 >= n and not eof:
                         return False
@@ -1346,37 +1456,19 @@ class IncrementalParser:
                         or UNQUOTED_KEY_RE.match(buf, after2) is not None
                     ):
                         self._pos += 1
-                        self._stack.pop()
-                        if top.kind == _KIND_OBJECT:
-                            self._obj_depth -= 1
-                        else:
-                            self._arr_depth -= 1
+                        self._pop_top_frame()
                         parent_below.state = _OBJ_AFTER_VALUE
                         return True
                 elif nxt_ch in ('"', "'"):
                     self._pos += 1
-                    self._stack.pop()
-                    if top.kind == _KIND_OBJECT:
-                        self._obj_depth -= 1
-                    else:
-                        self._arr_depth -= 1
+                    self._pop_top_frame()
                     parent_below.state = _OBJ_AFTER_VALUE
                     return True
 
         self._pos += 1
-        for popped in self._stack[match_idx:]:
-            if popped.kind == _KIND_OBJECT:
-                self._obj_depth -= 1
-            else:
-                self._arr_depth -= 1
-        del self._stack[match_idx:]
-        if self._stack:
-            parent = self._stack[-1]
-            parent.state = (
-                _OBJ_AFTER_VALUE if parent.kind == _KIND_OBJECT else _ARR_AFTER_VALUE
-            )
-        else:
-            self._handle_root_closed()
+        while len(self._stack) > match_idx:
+            self._pop_top_frame()
+        self._finish_frame_close()
         return True
 
     def _step_json(self, eof: bool) -> bool:
@@ -1398,6 +1490,7 @@ class IncrementalParser:
                     self._active_string,
                     stack_has_obj=self._obj_depth > 0,
                     stack_has_arr=self._arr_depth > 0,
+                    stack_has_tuple=self._tuple_depth > 0,
                     eof=eof,
                 )
                 if status == SCAN_PAUSED:
@@ -1469,6 +1562,7 @@ class IncrementalParser:
                 if m_bw is not None:
                     if m_bw.end() >= n and not eof:
                         self._pos = pos
+                        self._waiting_bw = True
                         return False
                     at_eof = eof and m_bw.end() >= n
                     val = _resolve_root_bareword(m_bw.group(0), at_true_eof=at_eof)
@@ -1496,7 +1590,7 @@ class IncrementalParser:
             top = stack[-1]
             state = top.state
 
-            # 4. Closing brackets (including ')' closing Python tuple frames)
+            # 4. Closing brackets (')' only closes when an active '(' tuple is on the stack)
             if ch == "}":
                 if state in (_OBJ_EXPECT_COLON, _OBJ_EXPECT_VALUE):
                     top.pending_key = None
@@ -1507,11 +1601,15 @@ class IncrementalParser:
                     self._obj_depth -= 1
                     if stack:
                         parent = stack[-1]
-                        parent.state = (
-                            _OBJ_AFTER_VALUE
-                            if parent.kind == _KIND_OBJECT
-                            else _ARR_AFTER_VALUE
-                        )
+                        if parent.kind == _KIND_OBJECT:
+                            if parent.snap_mirror is not None and parent.attached_key is not None:
+                                if parent.dirty_keys is None:
+                                    parent.dirty_keys = [parent.attached_key]
+                                else:
+                                    parent.dirty_keys.append(parent.attached_key)
+                            parent.state = _OBJ_AFTER_VALUE
+                        else:
+                            parent.state = _ARR_AFTER_VALUE
                     else:
                         self._handle_root_closed()
                     continue
@@ -1521,26 +1619,32 @@ class IncrementalParser:
                 pos = self._pos
                 continue
 
-            if ch == "]" or (ch == ")" and self._arr_depth > 0):
+            if ch == "]" or (ch == ")" and self._tuple_depth > 0):
                 if state in (_OBJ_EXPECT_COLON, _OBJ_EXPECT_VALUE):
                     top.pending_key = None
                     top.pending_key_quoted = False
-                if top.kind == _KIND_ARRAY:
+                if top.kind == _KIND_ARRAY and (ch == "]" or top.is_tuple):
                     pos += 1
                     stack.pop()
                     self._arr_depth -= 1
+                    if top.is_tuple:
+                        self._tuple_depth -= 1
                     if stack:
                         parent = stack[-1]
-                        parent.state = (
-                            _OBJ_AFTER_VALUE
-                            if parent.kind == _KIND_OBJECT
-                            else _ARR_AFTER_VALUE
-                        )
+                        if parent.kind == _KIND_OBJECT:
+                            if parent.snap_mirror is not None and parent.attached_key is not None:
+                                if parent.dirty_keys is None:
+                                    parent.dirty_keys = [parent.attached_key]
+                                else:
+                                    parent.dirty_keys.append(parent.attached_key)
+                            parent.state = _OBJ_AFTER_VALUE
+                        else:
+                            parent.state = _ARR_AFTER_VALUE
                     else:
                         self._handle_root_closed()
                     continue
                 self._pos = pos
-                if not self._handle_closer("]", eof):
+                if not self._handle_closer(ch, eof):
                     return False
                 pos = self._pos
                 continue
@@ -1553,20 +1657,28 @@ class IncrementalParser:
                 if ch == '"':
                     start = pos + 1
                     end_q = buf_find('"', start)
-                    if (
-                        end_q != -1
-                        and buf_find("\\", start, end_q) == -1
-                        and end_q + 1 < n
-                        and (
-                            buf[end_q + 1] == ":"
-                            or (buf[end_q + 1] == " " and end_q + 2 < n and buf[end_q + 2] == ":")
+                    if end_q != -1 and buf_find("\\", start, end_q) == -1 and end_q + 1 < n:
+                        c_after_q = buf[end_q + 1]
+                        colon_pos = (
+                            end_q + 1
+                            if c_after_q == ":"
+                            else (
+                                end_q + 2
+                                if c_after_q == " " and end_q + 2 < n and buf[end_q + 2] == ":"
+                                else -1
+                            )
                         )
-                    ):
-                        top.pending_key = buf[start:end_q]
-                        top.pending_key_quoted = True
-                        top.state = _OBJ_EXPECT_COLON
-                        pos = end_q + 1
-                        continue
+                        if colon_pos != -1:
+                            top.pending_key = buf[start:end_q]
+                            top.pending_key_quoted = True
+                            self._saw_kv_pair = True
+                            self._saw_strong_kv = True
+                            if self._phase == _PHASE_SPECULATIVE_JSON:
+                                self._maybe_promote_speculative()
+                            top.state = _OBJ_EXPECT_VALUE
+                            nxt_p = colon_pos + 1
+                            pos = nxt_p + 1 if (nxt_p < n and buf[nxt_p] == " ") else nxt_p
+                            continue
                     self._active_string = StringScannerState('"', CTX_OBJECT_KEY)
                     pos = start
                     continue
@@ -1578,6 +1690,7 @@ class IncrementalParser:
                 if m_key is not None:
                     if m_key.end() >= n and not eof:
                         self._pos = pos
+                        self._waiting_bw = True
                         return False
                     top.pending_key = m_key.group(0)
                     top.pending_key_quoted = False
@@ -1626,7 +1739,7 @@ class IncrementalParser:
                     continue
                 if ch in ("{", "[", "("):
                     pos += 1
-                    self._open_nested("{" if ch == "{" else "[")
+                    self._open_nested(ch)
                     continue
                 if ch == '"':
                     start = pos + 1
@@ -1648,6 +1761,11 @@ class IncrementalParser:
                         if pk is not None:
                             top.container[pk] = buf[start:end_q]
                             top.attached_key = pk
+                            if top.snap_mirror is not None:
+                                if top.dirty_keys is None:
+                                    top.dirty_keys = [pk]
+                                else:
+                                    top.dirty_keys.append(pk)
                             self._saw_strong_kv = True
                             if self._phase == _PHASE_SPECULATIVE_JSON:
                                 self._maybe_promote_speculative()
@@ -1671,7 +1789,7 @@ class IncrementalParser:
                         if tok_f in _EXACT_KEYWORDS:
                             val_f: Any = _EXACT_KEYWORDS[tok_f]
                             typed_f = True
-                        elif tok_f.isascii() and tok_f.isdigit():
+                        elif "0" <= tok_f[0] <= "9" and tok_f.isascii() and tok_f.isdigit():
                             try:
                                 val_f = int(tok_f)
                                 typed_f = True
@@ -1685,6 +1803,11 @@ class IncrementalParser:
                             if pk is not None:
                                 top.container[pk] = val_f
                                 top.attached_key = pk
+                                if top.snap_mirror is not None:
+                                    if top.dirty_keys is None:
+                                        top.dirty_keys = [pk]
+                                    else:
+                                        top.dirty_keys.append(pk)
                                 if typed_f or top.pending_key_quoted:
                                     self._saw_strong_kv = True
                                     if self._phase == _PHASE_SPECULATIVE_JSON:
@@ -1697,7 +1820,7 @@ class IncrementalParser:
                             top.pending_key_quoted = False
                             top.state = _OBJ_EXPECT_KEY_OR_END
                         continue
-                tok, new_pos = _scan_value_token(
+                tok, new_pos, pure_bw = _scan_value_token(
                     buf,
                     pos,
                     allow_multiword=True,
@@ -1705,6 +1828,7 @@ class IncrementalParser:
                 )
                 if tok is None:
                     self._pos = pos
+                    self._waiting_bw = pure_bw
                     return False
                 if tok:
                     val, is_typed = _resolve_bareword(tok, allow_eof_prefix=True)
@@ -1714,6 +1838,11 @@ class IncrementalParser:
                         if pk is not None:
                             top.container[pk] = val
                             top.attached_key = pk
+                            if top.snap_mirror is not None:
+                                if top.dirty_keys is None:
+                                    top.dirty_keys = [pk]
+                                else:
+                                    top.dirty_keys.append(pk)
                             if is_typed or top.pending_key_quoted:
                                 self._saw_strong_kv = True
                                 if self._phase == _PHASE_SPECULATIVE_JSON:
@@ -1746,7 +1875,7 @@ class IncrementalParser:
                     continue
                 if ch in ("{", "[", "("):
                     pos += 1
-                    self._open_nested("{" if ch == "{" else "[")
+                    self._open_nested(ch)
                     continue
                 if ch == '"':
                     start = pos + 1
@@ -1756,11 +1885,15 @@ class IncrementalParser:
                         and buf_find("\\", start, end_q) == -1
                         and end_q + 1 < n
                         and (
-                            buf[end_q + 1] in (",", "]", ")")
+                            buf[end_q + 1] in (",", "]")
+                            or (top.is_tuple and buf[end_q + 1] == ")")
                             or (
                                 buf[end_q + 1] == " "
                                 and end_q + 2 < n
-                                and buf[end_q + 2] in (",", "]", ")")
+                                and (
+                                    buf[end_q + 2] in (",", "]")
+                                    or (top.is_tuple and buf[end_q + 2] == ")")
+                                )
                             )
                         )
                     ):
@@ -1775,7 +1908,7 @@ class IncrementalParser:
                     self._active_string = StringScannerState("'", CTX_ARRAY_ELEMENT)
                     pos += 1
                     continue
-                tok, new_pos = _scan_value_token(
+                tok, new_pos, pure_bw = _scan_value_token(
                     buf,
                     pos,
                     allow_multiword=False,
@@ -1783,6 +1916,7 @@ class IncrementalParser:
                 )
                 if tok is None:
                     self._pos = pos
+                    self._waiting_bw = pure_bw
                     return False
                 if tok:
                     val, _ = _resolve_bareword(tok, allow_eof_prefix=True)
@@ -1837,7 +1971,9 @@ class StreamRepairer:
     __slots__ = (
         "_coerce_types",
         "_compiled_schema",
+        "_factory_memo",
         "_fill_defaults",
+        "_heal_memo",
         "_normalize_keys",
         "_parser",
         "_raw_chunks",
@@ -1877,6 +2013,8 @@ class StreamRepairer:
 
         self._parser = IncrementalParser(root_hint=root_hint)
         self._raw_chunks: list[str] = []
+        self._heal_memo: dict[tuple[int, int], Any] = {}
+        self._factory_memo: dict[int, Any] = {}
 
     @property
     def buffer(self) -> str:
@@ -1900,7 +2038,7 @@ class StreamRepairer:
         if self._compiled_schema is not None:
             from .coercer import heal_value
 
-            return heal_value(
+            healed = heal_value(
                 snap,
                 self._compiled_schema,
                 coerce_types=self._coerce_types,
@@ -1908,7 +2046,20 @@ class StreamRepairer:
                 strip_extra_fields=self._strip_extra_fields,
                 normalize_keys=self._normalize_keys,
                 return_instance=False,
+                memo=self._heal_memo,
+                factory_memo=self._factory_memo,
+                wrap_shared=_wrap_shared_healed,
             )
+            ht = type(healed)
+            if ht is _CowDict and healed._shared:
+                return _CowDict(healed, src_id=healed._src_id, shared=False)
+            if ht is _CowList and healed._shared:
+                return _CowList(healed, src_id=healed._src_id, shared=False)
+            if ht is dict:
+                return _CowDict(healed, shared=False)
+            if ht is list:
+                return _CowList(healed, shared=False)
+            return healed
         return snap
 
     def finalize(self, *, fill_defaults: bool = True) -> Any:
@@ -1936,4 +2087,6 @@ class StreamRepairer:
     def reset(self) -> None:
         """Clear internal buffers and state so the instance can be reused."""
         self._raw_chunks.clear()
+        self._heal_memo.clear()
+        self._factory_memo.clear()
         self._parser.reset()

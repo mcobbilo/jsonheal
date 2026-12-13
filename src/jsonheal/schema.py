@@ -42,6 +42,8 @@ class SchemaNode:
     additional_properties: SchemaNode | None = None
     prefix_items: tuple[SchemaNode, ...] = ()
     container_cls: type[Any] | None = None
+    key_alias_map: dict[str, str] | None = None
+    _placeholder_src: SchemaNode | None = None
 
 
 def _copy_node_into(src: SchemaNode, dst: SchemaNode) -> None:
@@ -60,6 +62,63 @@ def _copy_node_into(src: SchemaNode, dst: SchemaNode) -> None:
     dst.additional_properties = src.additional_properties
     dst.prefix_items = src.prefix_items
     dst.container_cls = src.container_cls
+    dst.key_alias_map = src.key_alias_map
+    dst._placeholder_src = None
+
+
+def _resolve_placeholders(root: SchemaNode) -> None:
+    """Propagate populated recursive definitions into any derived replace() wrappers."""
+    visited: set[int] = set()
+    stack: list[SchemaNode] = [root]
+    while stack:
+        cur = stack.pop()
+        cid = id(cur)
+        if cid in visited:
+            continue
+        visited.add(cid)
+
+        src = cur._placeholder_src
+        if src is not None and src is not cur:
+            while src._placeholder_src is not None and src._placeholder_src is not src:
+                src = src._placeholder_src
+            cur.kind = src.kind
+            cur.properties = src.properties
+            cur.required = src.required
+            cur.items = src.items
+            cur.variants = src.variants
+            cur.literal_values = src.literal_values
+            if not cur.has_default and src.has_default:
+                cur.has_default = True
+                cur.default_value = src.default_value
+            if cur.default_factory is None and src.default_factory is not None:
+                cur.default_factory = src.default_factory
+            cur.nullable = cur.nullable or src.nullable
+            if cur.target_cls is None:
+                cur.target_cls = src.target_cls
+            if cur.additional_properties is None:
+                cur.additional_properties = src.additional_properties
+            if not cur.prefix_items:
+                cur.prefix_items = src.prefix_items
+            if cur.container_cls is None:
+                cur.container_cls = src.container_cls
+            cur.key_alias_map = src.key_alias_map
+            cur._placeholder_src = None
+        elif src is cur:
+            cur._placeholder_src = None
+
+        for prop in cur.properties.values():
+            if id(prop) not in visited:
+                stack.append(prop)
+        if cur.items is not None and id(cur.items) not in visited:
+            stack.append(cur.items)
+        for var in cur.variants:
+            if id(var) not in visited:
+                stack.append(var)
+        if cur.additional_properties is not None and id(cur.additional_properties) not in visited:
+            stack.append(cur.additional_properties)
+        for p_item in cur.prefix_items:
+            if id(p_item) not in visited:
+                stack.append(p_item)
 
 
 def _resolve_json_pointer(root: dict[str, Any], ref: str) -> dict[str, Any] | None:
@@ -89,11 +148,14 @@ def _compile_json_schema(
             target_node = ref_cache[ref]
         else:
             placeholder = SchemaNode(kind="any")
+            placeholder._placeholder_src = placeholder
             ref_cache[ref] = placeholder
             target_dict = _resolve_json_pointer(root, ref)
             if target_dict is not None:
                 compiled_target = _compile_json_schema(target_dict, root, ref_cache)
                 _copy_node_into(compiled_target, placeholder)
+            else:
+                placeholder._placeholder_src = None
             target_node = placeholder
         if "default" in schema:
             return replace(target_node, has_default=True, default_value=schema["default"])
@@ -291,6 +353,7 @@ def _safe_type_hints(cls: Any) -> dict[str, Any]:
 
 def _compile_typed_dict(cls: Any, seen: dict[type[Any], SchemaNode]) -> SchemaNode:
     placeholder = SchemaNode(kind="object")
+    placeholder._placeholder_src = placeholder
     seen[cls] = placeholder
     hints = _safe_type_hints(cls)
     raw_req: frozenset[str] = getattr(cls, "__required_keys__", frozenset())
@@ -315,6 +378,7 @@ def _compile_typed_dict(cls: Any, seen: dict[type[Any], SchemaNode]) -> SchemaNo
 
 def _compile_dataclass(cls: type[Any], seen: dict[type[Any], SchemaNode]) -> SchemaNode:
     placeholder = SchemaNode(kind="object", target_cls=cls)
+    placeholder._placeholder_src = placeholder
     seen[cls] = placeholder
     hints = _safe_type_hints(cls)
     props: dict[str, SchemaNode] = {}
@@ -371,17 +435,24 @@ def _compile_type(tp: Any, seen: dict[type[Any], SchemaNode]) -> SchemaNode:
             _CLASS_CACHE[tp] = node
             return node
         if typing.is_typeddict(tp):
+            is_root = not seen
             node = _compile_typed_dict(tp, seen)
-            _CLASS_CACHE[tp] = node
+            if is_root:
+                _resolve_placeholders(node)
+                _CLASS_CACHE[tp] = node
             return node
         if dataclasses.is_dataclass(tp):
+            is_root = not seen
             node = _compile_dataclass(tp, seen)
-            _CLASS_CACHE[tp] = node
+            if is_root:
+                _resolve_placeholders(node)
+                _CLASS_CACHE[tp] = node
             return node
         if hasattr(tp, "model_json_schema") and callable(tp.model_json_schema):
             raw_js = tp.model_json_schema()
             if isinstance(raw_js, dict):
                 compiled = _compile_json_schema(raw_js, raw_js, {})
+                _resolve_placeholders(compiled)
                 node = replace(compiled, target_cls=tp)
                 _CLASS_CACHE[tp] = node
                 return node
@@ -450,7 +521,9 @@ def compile_schema(schema: Any) -> SchemaNode:
         return schema
 
     if isinstance(schema, dict):
-        return _compile_json_schema(schema, schema, {})
+        compiled_js = _compile_json_schema(schema, schema, {})
+        _resolve_placeholders(compiled_js)
+        return compiled_js
 
     if hasattr(schema, "model_json_schema") and callable(schema.model_json_schema):
         if isinstance(schema, type) and schema in _CLASS_CACHE:
@@ -458,9 +531,12 @@ def compile_schema(schema: Any) -> SchemaNode:
         raw_js = schema.model_json_schema()
         if isinstance(raw_js, dict):
             compiled = _compile_json_schema(raw_js, raw_js, {})
+            _resolve_placeholders(compiled)
             node = replace(compiled, target_cls=schema)
             if isinstance(schema, type):
                 _CLASS_CACHE[schema] = node
             return node
 
-    return _compile_type(schema, {})
+    compiled_tp = _compile_type(schema, {})
+    _resolve_placeholders(compiled_tp)
+    return compiled_tp

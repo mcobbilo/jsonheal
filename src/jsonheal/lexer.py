@@ -12,6 +12,7 @@ DQUOTE_SPAN_RE = re.compile(r'[^"\\]+')
 SQUOTE_SPAN_RE = re.compile(r"[^'\\]+")
 UNQUOTED_KEY_RE = re.compile(r"[A-Za-z0-9_$\-]+")
 BAREWORD_RE = re.compile(r"[A-Za-z0-9_$\-.+]+")
+MULTIWORD_WORD_RE = re.compile(r"""[^\s,}\]):/"'`]+""")
 URL_TAIL_RE = re.compile(r"[^\s,}\])]+")
 
 _HEX_CHARS = frozenset("0123456789abcdefABCDEF")
@@ -33,7 +34,7 @@ _ARRAY_KEYWORD_PREFIXES = ("true", "True", "false", "False", "null", "None")
 _KEY_KW_DELIMS = (" ", "\t", "\r", "\n", ",", "}", "]", ")")
 _ARR_KW_DELIMS = (" ", "\t", "\r", "\n", ",", "]", "}", ")", "/")
 
-# Integer constants replace Enum lookups in the hot loop (significant speedup on Python 3.10/3.11).
+# Integer constants replace Enum lookups in the hot loop.
 CTX_OBJECT_KEY = 0
 CTX_OBJECT_VALUE = 1
 CTX_ARRAY_ELEMENT = 2
@@ -42,9 +43,17 @@ CTX_ROOT_PRIMITIVE = 3
 QUOTE_CLOSE = 0
 QUOTE_INTERIOR = 1
 QUOTE_NEED_MORE = 2
+QUOTE_NEED_WS = 3
+QUOTE_NEED_LINE_COMMENT = 4
+QUOTE_NEED_BLOCK_COMMENT = 5
 
 SCAN_CLOSED = 0
 SCAN_PAUSED = 1
+
+WAIT_NONE = 0
+WAIT_WS = 1
+WAIT_LINE_COMMENT = 2
+WAIT_BLOCK_COMMENT = 3
 
 _SCAN_NEED_MORE = -1
 _SCAN_TRUNCATED_EOF = -2
@@ -58,8 +67,9 @@ class StringScannerState:
     quote_char: str
     context: int
     parts: list[str] = field(default_factory=list)
-    waiting_post_quote_ws: bool = False
+    waiting_mode: int = 0
     pending_ws: list[str] = field(default_factory=list)
+    pending_star: bool = False
 
     def current_text(self) -> str:
         """Return the decoded string accumulated so far."""
@@ -77,36 +87,15 @@ def _skip_horiz_ws(buf: str, idx: int) -> int:
     return m.end() if m is not None else idx
 
 
-def _skip_ws_tracking_newline(buf: str, idx: int) -> tuple[int, bool]:
-    m = WS_RE.match(buf, idx)
-    if m is None:
-        return idx, False
-    end = m.end()
-    span = buf[idx:end]
-    return end, ("\n" in span or "\r" in span)
+def _skip_ws_and_comments(buf: str, idx: int, eof: bool) -> tuple[int, bool, int]:
+    """Skip whitespace and comments.
 
-
-def _skip_comment(buf: str, idx: int, eof: bool) -> int | None:
-    """Skip a // or /* comment starting at idx. Returns new idx, or None if NEED_MORE."""
-    n = len(buf)
-    if idx + 1 >= n:
-        return None if not eof else n
-    nxt = buf[idx + 1]
-    if nxt == "/":
-        nl = buf.find("\n", idx + 2)
-        if nl == -1:
-            return None if not eof else n
-        return nl + 1
-    if nxt == "*":
-        end = buf.find("*/", idx + 2)
-        if end == -1:
-            return None if not eof else n
-        return end + 2
-    return idx
-
-
-def _skip_ws_and_comments(buf: str, idx: int, eof: bool) -> tuple[int, bool, bool]:
-    """Skip whitespace and comments. Returns (new_idx, saw_newline, need_more)."""
+    Returns (new_idx, saw_newline, wait_reason) where wait_reason is:
+      0               : not waiting for more comment bytes
+      WAIT_WS         : trailing single '/' at end of buffer (!eof)
+      WAIT_LINE_COMMENT  : inside unclosed '//' comment (!eof)
+      WAIT_BLOCK_COMMENT : inside unclosed '/*' comment (!eof)
+    """
     n = len(buf)
     saw_nl = False
     while idx < n:
@@ -123,15 +112,15 @@ def _skip_ws_and_comments(buf: str, idx: int, eof: bool) -> tuple[int, bool, boo
         if buf[idx] == "/":
             if idx + 1 >= n:
                 if not eof:
-                    return idx, saw_nl, True
+                    return idx, saw_nl, WAIT_WS
                 break
             nxt_ch = buf[idx + 1]
             if nxt_ch == "/":
                 nl = buf.find("\n", idx + 2)
                 if nl == -1:
                     if not eof:
-                        return idx, saw_nl, True
-                    return n, saw_nl, False
+                        return idx, saw_nl, WAIT_LINE_COMMENT
+                    return n, saw_nl, WAIT_NONE
                 saw_nl = True
                 idx = nl + 1
                 continue
@@ -139,25 +128,18 @@ def _skip_ws_and_comments(buf: str, idx: int, eof: bool) -> tuple[int, bool, boo
                 end_c = buf.find("*/", idx + 2)
                 if end_c == -1:
                     if not eof:
-                        return idx, saw_nl, True
-                    return n, saw_nl, False
+                        return idx, saw_nl, WAIT_BLOCK_COMMENT
+                    return n, saw_nl, WAIT_NONE
                 if not saw_nl and ("\n" in buf[idx + 2 : end_c] or "\r" in buf[idx + 2 : end_c]):
                     saw_nl = True
                 idx = end_c + 2
                 continue
         break
-    return idx, saw_nl, False
+    return idx, saw_nl, WAIT_NONE
 
 
 def _scan_simple_quoted_end(buf: str, start: int, quote: str, eof: bool) -> int:
-    """Scan to closing quote on the same line within 256 chars.
-
-    Returns:
-      >= 0 : index immediately after closing quote
-      -1   : NEED_MORE (hit end of buffer within <256 chars while not eof)
-      -2   : TRUNCATED_EOF (hit end of buffer within <256 chars at true eof)
-      -3   : UNCLOSED_LINE (hit newline or 256-char cap; independent of eof)
-    """
+    """Scan to closing quote on the same line within 256 chars."""
     n = len(buf)
     max_end = start + 256
     limit = n if n < max_end else max_end
@@ -224,12 +206,16 @@ def _looks_like_next_object_key(
             return QUOTE_INTERIOR
         if end_idx == _SCAN_TRUNCATED_EOF:
             return QUOTE_CLOSE if saw_nl else QUOTE_INTERIOR
-        after, _, need_more = _skip_ws_and_comments(buf, end_idx, eof)
-        if need_more:
-            return QUOTE_NEED_MORE
+        after, _, wait_reason = _skip_ws_and_comments(buf, end_idx, eof)
+        if wait_reason:
+            return (
+                QUOTE_NEED_MORE + wait_reason
+                if wait_reason in (WAIT_LINE_COMMENT, WAIT_BLOCK_COMMENT)
+                else QUOTE_NEED_MORE
+            )
         if after >= n:
             if not eof:
-                return QUOTE_NEED_MORE
+                return QUOTE_NEED_WS
             return QUOTE_CLOSE if saw_nl else QUOTE_INTERIOR
         return QUOTE_CLOSE if buf[after] == ":" else QUOTE_INTERIOR
 
@@ -237,11 +223,15 @@ def _looks_like_next_object_key(
     if m is not None and m.end() - idx <= 128:
         if m.end() >= n and not eof:
             return QUOTE_NEED_MORE
-        after, _, need_more = _skip_ws_and_comments(buf, m.end(), eof)
-        if need_more:
-            return QUOTE_NEED_MORE
+        after, _, wait_reason = _skip_ws_and_comments(buf, m.end(), eof)
+        if wait_reason:
+            return (
+                QUOTE_NEED_MORE + wait_reason
+                if wait_reason in (WAIT_LINE_COMMENT, WAIT_BLOCK_COMMENT)
+                else QUOTE_NEED_MORE
+            )
         if after >= n:
-            return QUOTE_NEED_MORE if not eof else QUOTE_INTERIOR
+            return QUOTE_NEED_WS if not eof else QUOTE_INTERIOR
         return QUOTE_CLOSE if buf[after] == ":" else QUOTE_INTERIOR
 
     return QUOTE_INTERIOR
@@ -273,12 +263,13 @@ def check_closing_quote(
     context: int,
     stack_has_obj: bool,
     stack_has_arr: bool,
+    stack_has_tuple: bool,
     eof: bool,
 ) -> int:
     """Determine whether an unescaped quote at buf[pos] closes the active string."""
     if quote_char == "'":
         return _check_closing_single_quote(
-            buf, pos, context, stack_has_obj, stack_has_arr, eof
+            buf, pos, context, stack_has_obj, stack_has_arr, stack_has_tuple, eof
         )
 
     if context == CTX_ROOT_PRIMITIVE:
@@ -290,15 +281,22 @@ def check_closing_quote(
         if (
             (context == CTX_OBJECT_KEY and c1 in (":", ",", "}"))
             or (context == CTX_OBJECT_VALUE and c1 in (",", "}"))
-            or (context == CTX_ARRAY_ELEMENT and c1 in (",", "]", ")"))
+            or (
+                context == CTX_ARRAY_ELEMENT
+                and (c1 in (",", "]") or (stack_has_tuple and c1 == ")"))
+            )
         ):
             return QUOTE_CLOSE
 
-    nxt, saw_nl, need_more = _skip_ws_and_comments(buf, pos + 1, eof)
-    if need_more:
-        return QUOTE_NEED_MORE
+    nxt, saw_nl, wait_reason = _skip_ws_and_comments(buf, pos + 1, eof)
+    if wait_reason:
+        return (
+            QUOTE_NEED_MORE + wait_reason
+            if wait_reason in (WAIT_LINE_COMMENT, WAIT_BLOCK_COMMENT)
+            else QUOTE_NEED_MORE
+        )
     if nxt >= n:
-        return QUOTE_CLOSE if eof else QUOTE_NEED_MORE
+        return QUOTE_CLOSE if eof else QUOTE_NEED_WS
 
     c = buf[nxt]
 
@@ -307,8 +305,14 @@ def check_closing_quote(
             return QUOTE_CLOSE
         had_ws = nxt > pos + 1
         if had_ws or c in ("{", "[", "("):
-            if c in ("{", "[", "(", "-", "+") or c.isdigit():
+            if c in ("{", "[", "(") or c.isdigit():
                 return QUOTE_CLOSE
+            if c in ("-", "+"):
+                if nxt + 1 >= n:
+                    return QUOTE_INTERIOR if eof else QUOTE_NEED_MORE
+                if buf[nxt + 1].isdigit() or buf[nxt + 1] == ".":
+                    return QUOTE_CLOSE
+                return QUOTE_INTERIOR
             if c in ('"', "'"):
                 end_idx = _scan_simple_quoted_end(buf, nxt, c, eof)
                 if end_idx == _SCAN_NEED_MORE:
@@ -316,11 +320,15 @@ def check_closing_quote(
                 if end_idx == _SCAN_TRUNCATED_EOF:
                     return QUOTE_CLOSE
                 if end_idx >= 0:
-                    after, _, nm2 = _skip_ws_and_comments(buf, end_idx, eof)
-                    if nm2:
-                        return QUOTE_NEED_MORE
+                    after, _, wr2 = _skip_ws_and_comments(buf, end_idx, eof)
+                    if wr2:
+                        return (
+                            QUOTE_NEED_MORE + wr2
+                            if wr2 in (WAIT_LINE_COMMENT, WAIT_BLOCK_COMMENT)
+                            else QUOTE_NEED_MORE
+                        )
                     if after >= n:
-                        return QUOTE_CLOSE if eof else QUOTE_NEED_MORE
+                        return QUOTE_CLOSE if eof else QUOTE_NEED_WS
                     if buf[after] in (",", "}", "]"):
                         return QUOTE_CLOSE
                     return QUOTE_INTERIOR
@@ -335,20 +343,25 @@ def check_closing_quote(
                 return QUOTE_CLOSE
             if n - nxt < 3 and "```".startswith(buf[nxt:n]) and not eof:
                 return QUOTE_NEED_MORE
-        if c in ("]", ")") and stack_has_arr:
-            after, _, nm2 = _skip_ws_and_comments(buf, nxt + 1, eof)
-            if nm2:
-                return QUOTE_NEED_MORE
+        if (c == "]" and stack_has_arr) or (c == ")" and stack_has_tuple):
+            after, _, wr2 = _skip_ws_and_comments(buf, nxt + 1, eof)
+            if wr2:
+                return (
+                    QUOTE_NEED_MORE + wr2
+                    if wr2 in (WAIT_LINE_COMMENT, WAIT_BLOCK_COMMENT)
+                    else QUOTE_NEED_MORE
+                )
             if after >= n:
-                return QUOTE_CLOSE if eof else QUOTE_NEED_MORE
-            if buf[after] in (",", "}", "]", ")", "`"):
+                return QUOTE_CLOSE if eof else QUOTE_NEED_WS
+            ca = buf[after]
+            if ca in (",", "}", "]", "`") or (stack_has_tuple and ca == ")"):
                 return QUOTE_CLOSE
         if saw_nl or (nxt > pos + 1 and c in ('"', "'")):
             return _looks_like_next_object_key(buf, nxt, eof, saw_nl=saw_nl)
         return QUOTE_INTERIOR
 
     # CTX_ARRAY_ELEMENT
-    if c in (",", "]", ")"):
+    if c in (",", "]") or (stack_has_tuple and c == ")"):
         return QUOTE_CLOSE
     if c == "`":
         if buf.startswith("```", nxt):
@@ -356,12 +369,17 @@ def check_closing_quote(
         if n - nxt < 3 and "```".startswith(buf[nxt:n]) and not eof:
             return QUOTE_NEED_MORE
     if c == "}" and stack_has_obj:
-        after, _, nm2 = _skip_ws_and_comments(buf, nxt + 1, eof)
-        if nm2:
-            return QUOTE_NEED_MORE
+        after, _, wr2 = _skip_ws_and_comments(buf, nxt + 1, eof)
+        if wr2:
+            return (
+                QUOTE_NEED_MORE + wr2
+                if wr2 in (WAIT_LINE_COMMENT, WAIT_BLOCK_COMMENT)
+                else QUOTE_NEED_MORE
+            )
         if after >= n:
-            return QUOTE_CLOSE if eof else QUOTE_NEED_MORE
-        if buf[after] in (",", "}", "]", ")", "`"):
+            return QUOTE_CLOSE if eof else QUOTE_NEED_WS
+        ca = buf[after]
+        if ca in (",", "}", "]", "`") or (stack_has_tuple and ca == ")"):
             return QUOTE_CLOSE
     if saw_nl:
         return _looks_like_array_value_starter(buf, nxt, eof)
@@ -374,6 +392,7 @@ def _check_closing_single_quote(
     context: int,
     stack_has_obj: bool,
     stack_has_arr: bool,
+    stack_has_tuple: bool,
     eof: bool,
 ) -> int:
     """Handle single-quoted strings, avoiding false closes on apostrophes like don't."""
@@ -385,18 +404,22 @@ def _check_closing_single_quote(
     if context == CTX_ROOT_PRIMITIVE:
         return QUOTE_CLOSE
 
-    nxt, saw_nl, need_more = _skip_ws_and_comments(buf, pos + 1, eof)
-    if need_more:
-        return QUOTE_NEED_MORE
+    nxt, saw_nl, wait_reason = _skip_ws_and_comments(buf, pos + 1, eof)
+    if wait_reason:
+        return (
+            QUOTE_NEED_MORE + wait_reason
+            if wait_reason in (WAIT_LINE_COMMENT, WAIT_BLOCK_COMMENT)
+            else QUOTE_NEED_MORE
+        )
     if nxt >= n:
-        return QUOTE_CLOSE if eof else QUOTE_NEED_MORE
+        return QUOTE_CLOSE if eof else QUOTE_NEED_WS
     c = buf[nxt]
     if context == CTX_OBJECT_KEY:
         if c in (":", ",", "}"):
             return QUOTE_CLOSE
         return QUOTE_INTERIOR
     if context == CTX_OBJECT_VALUE:
-        if c in (",", "}") or (c in ("]", ")") and stack_has_arr):
+        if c in (",", "}") or (c == "]" and stack_has_arr) or (c == ")" and stack_has_tuple):
             return QUOTE_CLOSE
         if c == "`":
             if buf.startswith("```", nxt):
@@ -407,7 +430,11 @@ def _check_closing_single_quote(
             return _looks_like_next_object_key(buf, nxt, eof, saw_nl=saw_nl)
         return QUOTE_INTERIOR
     if context == CTX_ARRAY_ELEMENT:
-        if c in (",", "]", ")") or (c == "}" and stack_has_obj):
+        if (
+            c in (",", "]")
+            or (stack_has_tuple and c == ")")
+            or (c == "}" and stack_has_obj)
+        ):
             return QUOTE_CLOSE
         if c == "`":
             if buf.startswith("```", nxt):
@@ -427,6 +454,7 @@ def scan_string_step(
     *,
     stack_has_obj: bool,
     stack_has_arr: bool,
+    stack_has_tuple: bool,
     eof: bool,
 ) -> tuple[int, int]:
     """Advance scanning a quoted string from buf[pos:]. Returns (status, new_pos)."""
@@ -486,9 +514,9 @@ def scan_string_step(
                         if pos + 6 >= n:
                             if not eof:
                                 return SCAN_PAUSED, pos
-                            parts.append("\ufffd")
-                            pos += 6
-                            continue
+                            # Unclosed stream truncated mid-surrogate-pair escape -> drop tail
+                            pos = n
+                            break
                         if buf[pos + 6] == "\\":
                             if pos + 8 > n:
                                 if not eof:
@@ -534,7 +562,7 @@ def scan_string_step(
             continue
 
         if ch == quote:
-            state.waiting_post_quote_ws = False
+            state.waiting_mode = WAIT_NONE
             decision = check_closing_quote(
                 buf,
                 pos,
@@ -542,12 +570,16 @@ def scan_string_step(
                 ctx,
                 stack_has_obj,
                 stack_has_arr,
+                stack_has_tuple,
                 eof,
             )
-            if decision == QUOTE_NEED_MORE:
-                nxt_ws, _, nm_ws = _skip_ws_and_comments(buf, pos + 1, False)
-                if not nm_ws and nxt_ws >= n:
-                    state.waiting_post_quote_ws = True
+            if decision >= QUOTE_NEED_MORE:
+                wait_mode = decision - QUOTE_NEED_MORE
+                state.waiting_mode = wait_mode
+                if wait_mode == WAIT_BLOCK_COMMENT:
+                    state.pending_star = not buf.endswith("/*") and buf.endswith("*")
+                else:
+                    state.pending_star = False
                 return SCAN_PAUSED, pos
             if decision == QUOTE_INTERIOR:
                 parts.append(quote)

@@ -17,14 +17,14 @@ _TRUE_STRINGS = frozenset({"true", "yes", "y", "1", "on"})
 _FALSE_STRINGS = frozenset({"false", "no", "n", "0", "off"})
 _CURRENCY_AND_UNDERSCORE = str.maketrans("", "", "$€£¥₹_")
 
-_UNION_PRIORITY: dict[str, int] = {
-    "object": 0,
-    "array": 1,
-    "boolean": 2,
-    "integer": 3,
-    "number": 4,
-    "literal": 5,
-    "string": 6,
+_SCALAR_FIRST_PRIORITY: dict[str, int] = {
+    "boolean": 0,
+    "integer": 1,
+    "number": 2,
+    "literal": 3,
+    "string": 4,
+    "object": 5,
+    "array": 6,
     "any": 7,
     "null": 8,
 }
@@ -54,7 +54,9 @@ def _clean_numeric_string(raw: str) -> str | None:
 
 
 def _normalize_json_compatible(val: Any) -> Any:
-    """Convert Python-only default objects (Enum, set, frozenset, tuple) into JSON values."""
+    """Convert Python-only or non-finite default objects into RFC 8259 JSON values."""
+    if isinstance(val, float) and (math.isnan(val) or math.isinf(val)):
+        return None
     if isinstance(val, enum.Enum):
         return _normalize_json_compatible(val.value)
     if isinstance(val, (set, frozenset)):
@@ -70,9 +72,19 @@ def _normalize_json_compatible(val: Any) -> Any:
     return val
 
 
-def synthesize_default(node: SchemaNode, _seen: set[int] | None = None) -> Any:
+def synthesize_default(
+    node: SchemaNode,
+    _seen: set[int] | None = None,
+    *,
+    factory_memo: dict[int, Any] | None = None,
+) -> Any:
     """Synthesize a deterministic, JSON-compatible default or zero-value for a SchemaNode."""
     if node.default_factory is not None:
+        if factory_memo is not None:
+            nid = id(node)
+            if nid not in factory_memo:
+                factory_memo[nid] = _normalize_json_compatible(node.default_factory())
+            return copy.deepcopy(factory_memo[nid])
         return _normalize_json_compatible(node.default_factory())
     if node.has_default:
         return _normalize_json_compatible(copy.deepcopy(node.default_value))
@@ -110,14 +122,20 @@ def synthesize_default(node: SchemaNode, _seen: set[int] | None = None) -> Any:
                 else None
             )
         if kind == "union":
-            return synthesize_default(node.variants[0], seen) if node.variants else None
+            return (
+                synthesize_default(node.variants[0], seen, factory_memo=factory_memo)
+                if node.variants
+                else None
+            )
         if kind == "object":
             out: dict[str, Any] = {}
             for prop_name, prop_node in node.properties.items():
                 if prop_name in node.required or (
                     prop_node.has_default or prop_node.default_factory is not None
                 ):
-                    out[prop_name] = synthesize_default(prop_node, seen)
+                    out[prop_name] = synthesize_default(
+                        prop_node, seen, factory_memo=factory_memo
+                    )
             return out
         return {}
     finally:
@@ -134,7 +152,9 @@ def _exact_literal_match(value: Any, literal_values: tuple[Any, ...]) -> tuple[b
     return False, value
 
 
-def _matches_exactly(value: Any, node: SchemaNode) -> bool:
+def _matches_exactly(value: Any, node: SchemaNode, _depth: int = 0) -> bool:
+    if _depth > 32:
+        return True
     kind = node.kind
     if value is None:
         return kind == "null" or node.nullable
@@ -149,14 +169,42 @@ def _matches_exactly(value: Any, node: SchemaNode) -> bool:
     if kind == "string":
         return isinstance(value, str)
     if kind == "array":
-        return isinstance(value, list)
+        if not isinstance(value, list):
+            return False
+        prefix = node.prefix_items
+        plen = len(prefix)
+        if plen:
+            limit = len(value) if len(value) < plen else plen
+            for i in range(limit):
+                if not _matches_exactly(value[i], prefix[i], _depth + 1):
+                    return False
+        if node.items is not None:
+            for i in range(plen, len(value)):
+                if not _matches_exactly(value[i], node.items, _depth + 1):
+                    return False
+        return True
     if kind == "object":
-        return isinstance(value, dict)
+        if not isinstance(value, dict):
+            return False
+        for rk in node.required:
+            if rk not in value:
+                return False
+        props = node.properties
+        addl = node.additional_properties
+        if props or addl is not None:
+            for k, v in value.items():
+                pnode = props.get(k)
+                if pnode is not None:
+                    if not _matches_exactly(v, pnode, _depth + 1):
+                        return False
+                elif addl is not None and not _matches_exactly(v, addl, _depth + 1):
+                    return False
+        return True
     if kind == "literal":
         matched, _ = _exact_literal_match(value, node.literal_values)
         return matched
     if kind == "union":
-        return any(_matches_exactly(value, v) for v in node.variants)
+        return any(_matches_exactly(value, v, _depth + 1) for v in node.variants)
     return False
 
 
@@ -165,15 +213,16 @@ def _fallback_on_unparseable(
     node: SchemaNode,
     *,
     fill_defaults: bool,
+    factory_memo: dict[int, Any] | None = None,
 ) -> Any:
     if node.nullable:
         return None
     if node.default_factory is not None:
-        return _normalize_json_compatible(node.default_factory())
+        return synthesize_default(node, factory_memo=factory_memo)
     if node.has_default:
         return _normalize_json_compatible(copy.deepcopy(node.default_value))
     if fill_defaults:
-        return synthesize_default(node)
+        return synthesize_default(node, factory_memo=factory_memo)
     return value
 
 
@@ -270,6 +319,39 @@ def _try_coerce_literal(value: Any, node: SchemaNode) -> tuple[bool, Any]:
     return False, value
 
 
+def _can_coerce_cleanly(value: Any, node: SchemaNode, _depth: int = 0) -> bool:
+    if _depth > 16:
+        return True
+    if value is None:
+        return node.kind == "null" or node.nullable
+    kind = node.kind
+    if kind == "any":
+        return True
+    if kind == "null":
+        return False
+    if kind == "integer":
+        return _try_coerce_integer(value) is not _SENTINEL
+    if kind == "number":
+        return _try_coerce_number(value) is not _SENTINEL
+    if kind == "boolean":
+        return _try_coerce_boolean(value) is not _SENTINEL
+    if kind == "literal":
+        return _try_coerce_literal(value, node)[0]
+    if kind == "string":
+        return isinstance(value, (str, int, float, bool))
+    if kind == "object":
+        return isinstance(value, dict) or (
+            isinstance(value, str) and value.lstrip().startswith("{")
+        )
+    if kind == "array":
+        return isinstance(value, list) or (
+            isinstance(value, str) and value.lstrip().startswith("[")
+        )
+    if kind == "union":
+        return any(_can_coerce_cleanly(value, v, _depth + 1) for v in node.variants)
+    return False
+
+
 def _build_key_alias_map(properties: dict[str, SchemaNode]) -> dict[str, str]:
     """Map canonical keys to unique property names; drop ambiguous collisions."""
     canon_to_props: dict[str, list[str]] = {}
@@ -281,6 +363,14 @@ def _build_key_alias_map(properties: dict[str, SchemaNode]) -> dict[str, str]:
         for canon, names in canon_to_props.items()
         if len(names) == 1
     }
+
+
+def _get_key_alias_map(node: SchemaNode) -> dict[str, str]:
+    alias_map = node.key_alias_map
+    if alias_map is None:
+        alias_map = _build_key_alias_map(node.properties)
+        node.key_alias_map = alias_map
+    return alias_map
 
 
 def _prepare_object_dict(
@@ -299,9 +389,11 @@ def _prepare_object_dict(
     if not isinstance(value, dict):
         return value
 
-    working: dict[str, Any] = dict(value)
+    working: dict[str, Any] = (
+        dict(dict.items(value)) if type(value) is not dict else dict(value)
+    )
     if normalize_keys and node.properties:
-        alias_map = _build_key_alias_map(node.properties)
+        alias_map = _get_key_alias_map(node)
         remapped: dict[str, Any] = {}
         for k, v in working.items():
             if k in node.properties:
@@ -320,11 +412,56 @@ def _prepare_object_dict(
     return working
 
 
+def _score_object_variant(
+    raw_dict: dict[str, Any],
+    variant: SchemaNode,
+    *,
+    coerce_types: bool,
+    normalize_keys: bool,
+) -> tuple[int, int, int, int, int]:
+    """Score an object union variant by discriminator literals, normalized keys, and types."""
+    norm_d = _prepare_object_dict(
+        raw_dict,
+        variant,
+        coerce_types=False,
+        normalize_keys=normalize_keys,
+        strip_extra_fields=False,
+    )
+    if not isinstance(norm_d, dict):
+        return (0, -999, 0, 0, -999)
+
+    lit_matches = 0
+    lit_mismatches = 0
+    prop_hits = 0
+    type_ok = 0
+
+    for k, v in norm_d.items():
+        pnode = variant.properties.get(k)
+        if pnode is None:
+            continue
+        prop_hits += 1
+        if pnode.kind == "literal":
+            ok_lit = _exact_literal_match(v, pnode.literal_values)[0] or (
+                coerce_types and _try_coerce_literal(v, pnode)[0]
+            )
+            if ok_lit:
+                lit_matches += 1
+                type_ok += 1
+            else:
+                lit_mismatches += 1
+        elif _matches_exactly(v, pnode) or (coerce_types and _can_coerce_cleanly(v, pnode)):
+            type_ok += 1
+
+    missing_req = sum(1 for rk in variant.required if rk not in norm_d)
+    return (lit_matches, -lit_mismatches, prop_hits, type_ok, -missing_req)
+
+
 def _inject_object_defaults(
     out: dict[str, Any],
     node: SchemaNode,
     *,
     fill_defaults: bool,
+    factory_memo: dict[int, Any] | None = None,
 ) -> None:
     """Populate missing required/default fields in deterministic declaration order."""
     if not fill_defaults:
@@ -335,7 +472,7 @@ def _inject_object_defaults(
         if not (is_req or has_def):
             continue
         if prop_key not in out or (out[prop_key] is None and not prop_node.nullable):
-            out[prop_key] = synthesize_default(prop_node)
+            out[prop_key] = synthesize_default(prop_node, factory_memo=factory_memo)
 
 
 def _heal_scalar(
@@ -344,6 +481,7 @@ def _heal_scalar(
     *,
     coerce_types: bool,
     fill_defaults: bool,
+    factory_memo: dict[int, Any] | None = None,
 ) -> Any:
     kind = node.kind
     if kind == "any":
@@ -353,14 +491,16 @@ def _heal_scalar(
     if value is None:
         if node.nullable:
             return None
-        return synthesize_default(node) if fill_defaults else None
+        return synthesize_default(node, factory_memo=factory_memo) if fill_defaults else None
     if kind == "literal":
         if not coerce_types:
             return value.value if isinstance(value, enum.Enum) else value
         matched, coerced = _try_coerce_literal(value, node)
         if matched:
             return coerced
-        return _fallback_on_unparseable(value, node, fill_defaults=fill_defaults)
+        return _fallback_on_unparseable(
+            value, node, fill_defaults=fill_defaults, factory_memo=factory_memo
+        )
     if not coerce_types:
         return value
     if kind == "integer":
@@ -369,17 +509,23 @@ def _heal_scalar(
             return res
         if isinstance(value, float):
             return value
-        return _fallback_on_unparseable(value, node, fill_defaults=fill_defaults)
+        return _fallback_on_unparseable(
+            value, node, fill_defaults=fill_defaults, factory_memo=factory_memo
+        )
     if kind == "number":
         res = _try_coerce_number(value)
         if res is not _SENTINEL:
             return res
-        return _fallback_on_unparseable(value, node, fill_defaults=fill_defaults)
+        return _fallback_on_unparseable(
+            value, node, fill_defaults=fill_defaults, factory_memo=factory_memo
+        )
     if kind == "boolean":
         res = _try_coerce_boolean(value)
         if res is not _SENTINEL:
             return res
-        return _fallback_on_unparseable(value, node, fill_defaults=fill_defaults)
+        return _fallback_on_unparseable(
+            value, node, fill_defaults=fill_defaults, factory_memo=factory_memo
+        )
     if kind == "string":
         if isinstance(value, str):
             return value
@@ -399,10 +545,10 @@ def _heal_iterative(
     fill_defaults: bool,
     strip_extra_fields: bool,
     normalize_keys: bool,
+    factory_memo: dict[int, Any] | None = None,
 ) -> Any:
     """Explicit-stack iterative schema healer for arbitrarily deep recursive schemas."""
     holder: list[Any] = [None]
-    # Stack items: (is_post, val_or_out, node, target_container, target_key)
     work: list[tuple[bool, Any, SchemaNode, Any, Any]] = [
         (False, root_val, root_node, holder, 0)
     ]
@@ -410,7 +556,9 @@ def _heal_iterative(
     while work:
         is_post, val, node, parent, key = work.pop()
         if is_post:
-            _inject_object_defaults(val, node, fill_defaults=fill_defaults)
+            _inject_object_defaults(
+                val, node, fill_defaults=fill_defaults, factory_memo=factory_memo
+            )
             continue
 
         kind = node.kind
@@ -419,7 +567,11 @@ def _heal_iterative(
                 parent[key] = (
                     None
                     if node.nullable
-                    else (synthesize_default(node) if fill_defaults else None)
+                    else (
+                        synthesize_default(node, factory_memo=factory_memo)
+                        if fill_defaults
+                        else None
+                    )
                 )
                 continue
             exact_matches = [v for v in node.variants if _matches_exactly(val, v)]
@@ -428,38 +580,68 @@ def _heal_iterative(
                 if isinstance(val, dict) and len(exact_matches) > 1:
                     chosen = max(
                         exact_matches,
-                        key=lambda v: sum(1 for k in val if k in v.properties),
+                        key=lambda v: _score_object_variant(
+                            val, v, coerce_types=coerce_types, normalize_keys=normalize_keys
+                        ),
                     )
                 work.append((False, val, chosen, parent, key))
                 continue
             if not coerce_types:
                 parent[key] = val
                 continue
-            ordered = sorted(node.variants, key=lambda v: _UNION_PRIORITY.get(v.kind, 9))
+
+            dict_cand: dict[str, Any] | None = val if isinstance(val, dict) else None
+            if dict_cand is None and isinstance(val, str) and val.lstrip().startswith("{"):
+                f_obj, u_obj = parse_raw(val, root_hint="object")
+                if f_obj and isinstance(u_obj, dict):
+                    dict_cand = u_obj
+            if dict_cand is not None:
+                obj_vars = [v for v in node.variants if v.kind == "object"]
+                if obj_vars:
+                    best_obj = max(
+                        obj_vars,
+                        key=lambda v: _score_object_variant(
+                            dict_cand, v, coerce_types=True, normalize_keys=normalize_keys
+                        ),
+                    )
+                    work.append((False, dict_cand, best_obj, parent, key))
+                    continue
+
+            list_cand: list[Any] | None = val if isinstance(val, list) else None
+            if list_cand is None and isinstance(val, str) and val.lstrip().startswith("["):
+                f_arr, u_arr = parse_raw(val, root_hint="array")
+                if f_arr and isinstance(u_arr, list):
+                    list_cand = u_arr
+            if list_cand is not None:
+                arr_vars = [v for v in node.variants if v.kind == "array"]
+                if arr_vars:
+                    work.append((False, list_cand, arr_vars[0], parent, key))
+                    continue
+
+            ordered = sorted(node.variants, key=lambda v: _SCALAR_FIRST_PRIORITY.get(v.kind, 9))
             matched_var: SchemaNode | None = None
             coerced_val: Any = val
             for variant in ordered:
-                if variant.kind in ("object", "array"):
-                    if (
-                        variant.kind == "object"
-                        and isinstance(val, str)
-                        and val.lstrip().startswith("{")
-                    ):
-                        matched_var = variant
-                        break
-                    if variant.kind == "array" and (isinstance(val, str) or val is not None):
+                if variant.kind == "object":
+                    continue
+                if variant.kind == "array":
+                    if val is not None:
                         matched_var = variant
                         break
                 else:
                     cand = _heal_scalar(
-                        val, variant, coerce_types=True, fill_defaults=False
+                        val,
+                        variant,
+                        coerce_types=True,
+                        fill_defaults=False,
+                        factory_memo=factory_memo,
                     )
                     if _matches_exactly(cand, variant):
                         coerced_val = cand
                         matched_var = variant
                         break
             if matched_var is not None:
-                if matched_var.kind in ("object", "array"):
+                if matched_var.kind == "array":
                     work.append((False, val, matched_var, parent, key))
                 else:
                     parent[key] = coerced_val
@@ -480,7 +662,11 @@ def _heal_iterative(
                     parent[key] = (
                         None
                         if node.nullable
-                        else (synthesize_default(node) if fill_defaults else None)
+                        else (
+                            synthesize_default(node, factory_memo=factory_memo)
+                            if fill_defaults
+                            else None
+                        )
                     )
                 else:
                     parent[key] = prepped
@@ -513,7 +699,11 @@ def _heal_iterative(
                     parent[key] = (
                         None
                         if node.nullable
-                        else (synthesize_default(node) if fill_defaults else None)
+                        else (
+                            synthesize_default(node, factory_memo=factory_memo)
+                            if fill_defaults
+                            else None
+                        )
                     )
                     continue
                 if coerce_types:
@@ -536,6 +726,7 @@ def _heal_iterative(
             node,
             coerce_types=coerce_types,
             fill_defaults=fill_defaults,
+            factory_memo=factory_memo,
         )
 
     return holder[0]
@@ -550,6 +741,9 @@ def _heal_object(
     strip_extra_fields: bool,
     normalize_keys: bool,
     depth: int,
+    memo: dict[tuple[int, int], Any] | None,
+    factory_memo: dict[int, Any] | None,
+    wrap_shared: Any | None,
 ) -> Any:
     working = _prepare_object_dict(
         value,
@@ -562,7 +756,7 @@ def _heal_object(
         if working is None:
             if node.nullable:
                 return None
-            return synthesize_default(node) if fill_defaults else None
+            return synthesize_default(node, factory_memo=factory_memo) if fill_defaults else None
         return working
 
     out: dict[str, Any] = {}
@@ -577,12 +771,17 @@ def _heal_object(
                 strip_extra_fields=strip_extra_fields,
                 normalize_keys=normalize_keys,
                 depth=depth + 1,
+                memo=memo,
+                factory_memo=factory_memo,
+                wrap_shared=wrap_shared,
             )
         else:
             out[k] = v
 
-    _inject_object_defaults(out, node, fill_defaults=fill_defaults)
-    return out
+    _inject_object_defaults(
+        out, node, fill_defaults=fill_defaults, factory_memo=factory_memo
+    )
+    return wrap_shared(out, 0) if wrap_shared is not None else out
 
 
 def _heal_array(
@@ -594,6 +793,9 @@ def _heal_array(
     strip_extra_fields: bool,
     normalize_keys: bool,
     depth: int,
+    memo: dict[tuple[int, int], Any] | None,
+    factory_memo: dict[int, Any] | None,
+    wrap_shared: Any | None,
 ) -> Any:
     if isinstance(value, str) and coerce_types:
         if value.lstrip().startswith("["):
@@ -605,7 +807,7 @@ def _heal_array(
         if value is None:
             if node.nullable:
                 return None
-            return synthesize_default(node) if fill_defaults else None
+            return synthesize_default(node, factory_memo=factory_memo) if fill_defaults else None
         if coerce_types:
             value = [value]
         else:
@@ -613,7 +815,61 @@ def _heal_array(
 
     out: list[Any] = []
     prefix = node.prefix_items
-    for idx, item in enumerate(value):
+    spine_id = getattr(value, "_src_id", 0) if memo is not None else 0
+    closed_n = getattr(value, "_closed_len", 0) if spine_id < 0 else 0
+    if memo is not None and spine_id < 0 and closed_n > 0:
+        skey = (spine_id, id(node))
+        prev_prefix: list[Any] | None = memo.get(skey)
+        if prev_prefix is None:
+            prev_prefix = []
+            memo[skey] = prev_prefix
+        start_prev = len(prev_prefix)
+        if start_prev > closed_n:
+            del prev_prefix[closed_n:]
+            start_prev = closed_n
+        for j in range(start_prev, closed_n):
+            raw_item = list.__getitem__(value, j)
+            inode = prefix[j] if j < len(prefix) else node.items
+            prev_prefix.append(
+                _heal_recursive(
+                    raw_item,
+                    inode,
+                    coerce_types=coerce_types,
+                    fill_defaults=fill_defaults,
+                    strip_extra_fields=strip_extra_fields,
+                    normalize_keys=normalize_keys,
+                    depth=depth + 1,
+                    memo=memo,
+                    factory_memo=factory_memo,
+                    wrap_shared=wrap_shared,
+                )
+                if inode is not None
+                else raw_item
+            )
+        out = prev_prefix.copy()
+        for j in range(closed_n, len(value)):
+            raw_item = list.__getitem__(value, j)
+            inode = prefix[j] if j < len(prefix) else node.items
+            out.append(
+                _heal_recursive(
+                    raw_item,
+                    inode,
+                    coerce_types=coerce_types,
+                    fill_defaults=fill_defaults,
+                    strip_extra_fields=strip_extra_fields,
+                    normalize_keys=normalize_keys,
+                    depth=depth + 1,
+                    memo=memo,
+                    factory_memo=factory_memo,
+                    wrap_shared=wrap_shared,
+                )
+                if inode is not None
+                else raw_item
+            )
+        return wrap_shared(out, 0) if wrap_shared is not None else out
+
+    iter_items = list.__iter__(value) if isinstance(value, list) else iter(value)
+    for idx, item in enumerate(iter_items):
         item_node = prefix[idx] if idx < len(prefix) else node.items
         if item_node is not None:
             out.append(
@@ -625,11 +881,14 @@ def _heal_array(
                     strip_extra_fields=strip_extra_fields,
                     normalize_keys=normalize_keys,
                     depth=depth + 1,
+                    memo=memo,
+                    factory_memo=factory_memo,
+                    wrap_shared=wrap_shared,
                 )
             )
         else:
             out.append(item)
-    return out
+    return wrap_shared(out, 0) if wrap_shared is not None else out
 
 
 def _heal_union(
@@ -641,12 +900,15 @@ def _heal_union(
     strip_extra_fields: bool,
     normalize_keys: bool,
     depth: int,
+    memo: dict[tuple[int, int], Any] | None,
+    factory_memo: dict[int, Any] | None,
+    wrap_shared: Any | None,
 ) -> Any:
     if value is None:
         if node.nullable:
             return None
         if fill_defaults:
-            return synthesize_default(node)
+            return synthesize_default(node, factory_memo=factory_memo)
         return None
 
     exact_matches = [v for v in node.variants if _matches_exactly(value, v)]
@@ -655,7 +917,9 @@ def _heal_union(
         if isinstance(value, dict) and len(exact_matches) > 1:
             chosen = max(
                 exact_matches,
-                key=lambda v: sum(1 for k in value if k in v.properties),
+                key=lambda v: _score_object_variant(
+                    value, v, coerce_types=coerce_types, normalize_keys=normalize_keys
+                ),
             )
         return _heal_recursive(
             value,
@@ -665,12 +929,96 @@ def _heal_union(
             strip_extra_fields=strip_extra_fields,
             normalize_keys=normalize_keys,
             depth=depth + 1,
+            memo=memo,
+            factory_memo=factory_memo,
+            wrap_shared=wrap_shared,
         )
 
     if not coerce_types:
         return value
 
-    ordered = sorted(node.variants, key=lambda v: _UNION_PRIORITY.get(v.kind, 9))
+    # Object or double-encoded JSON object against object variants
+    dict_cand: dict[str, Any] | None = value if isinstance(value, dict) else None
+    if dict_cand is None and isinstance(value, str) and value.lstrip().startswith("{"):
+        f_obj, u_obj = parse_raw(value, root_hint="object")
+        if f_obj and isinstance(u_obj, dict):
+            dict_cand = u_obj
+    if dict_cand is not None:
+        obj_vars = [v for v in node.variants if v.kind == "object"]
+        if obj_vars:
+            best_obj = max(
+                obj_vars,
+                key=lambda v: _score_object_variant(
+                    dict_cand, v, coerce_types=True, normalize_keys=normalize_keys
+                ),
+            )
+            return _heal_object(
+                dict_cand,
+                best_obj,
+                coerce_types=True,
+                fill_defaults=fill_defaults,
+                strip_extra_fields=strip_extra_fields,
+                normalize_keys=normalize_keys,
+                depth=depth + 1,
+                memo=memo,
+                factory_memo=factory_memo,
+                wrap_shared=wrap_shared,
+            )
+
+    # Array or double-encoded JSON array against array variants
+    list_cand: list[Any] | None = value if isinstance(value, list) else None
+    if list_cand is None and isinstance(value, str) and value.lstrip().startswith("["):
+        f_arr, u_arr = parse_raw(value, root_hint="array")
+        if f_arr and isinstance(u_arr, list):
+            list_cand = u_arr
+    if list_cand is not None:
+        arr_vars = [v for v in node.variants if v.kind == "array"]
+        for arr_var in arr_vars:
+            healed_arr = _heal_array(
+                list_cand,
+                arr_var,
+                coerce_types=True,
+                fill_defaults=False,
+                strip_extra_fields=strip_extra_fields,
+                normalize_keys=normalize_keys,
+                depth=depth + 1,
+                memo=memo,
+                factory_memo=factory_memo,
+                wrap_shared=wrap_shared,
+            )
+            if _matches_exactly(healed_arr, arr_var):
+                return (
+                    _heal_array(
+                        list_cand,
+                        arr_var,
+                        coerce_types=True,
+                        fill_defaults=True,
+                        strip_extra_fields=strip_extra_fields,
+                        normalize_keys=normalize_keys,
+                        depth=depth + 1,
+                        memo=memo,
+                        factory_memo=factory_memo,
+                        wrap_shared=wrap_shared,
+                    )
+                    if fill_defaults
+                    else healed_arr
+                )
+        if arr_vars:
+            return _heal_array(
+                list_cand,
+                arr_vars[0],
+                coerce_types=True,
+                fill_defaults=fill_defaults,
+                strip_extra_fields=strip_extra_fields,
+                normalize_keys=normalize_keys,
+                depth=depth + 1,
+                memo=memo,
+                factory_memo=factory_memo,
+                wrap_shared=wrap_shared,
+            )
+
+    # Scalar inputs: try scalar variants before scalar-to-1-element-array wrapping
+    ordered = sorted(node.variants, key=lambda v: _SCALAR_FIRST_PRIORITY.get(v.kind, 9))
     for variant in ordered:
         healed = _heal_recursive(
             value,
@@ -680,6 +1028,9 @@ def _heal_union(
             strip_extra_fields=strip_extra_fields,
             normalize_keys=normalize_keys,
             depth=depth + 1,
+            memo=memo,
+            factory_memo=factory_memo,
+            wrap_shared=wrap_shared,
         )
         if _matches_exactly(healed, variant):
             if fill_defaults and variant.kind == "object":
@@ -691,6 +1042,9 @@ def _heal_union(
                     strip_extra_fields=strip_extra_fields,
                     normalize_keys=normalize_keys,
                     depth=depth + 1,
+                    memo=memo,
+                    factory_memo=factory_memo,
+                    wrap_shared=wrap_shared,
                 )
             return healed
 
@@ -706,6 +1060,9 @@ def _heal_recursive(
     strip_extra_fields: bool,
     normalize_keys: bool,
     depth: int = 0,
+    memo: dict[tuple[int, int], Any] | None = None,
+    factory_memo: dict[int, Any] | None = None,
+    wrap_shared: Any | None = None,
 ) -> Any:
     if depth >= _ITERATIVE_DEPTH_LIMIT:
         return _heal_iterative(
@@ -715,11 +1072,19 @@ def _heal_recursive(
             fill_defaults=fill_defaults,
             strip_extra_fields=strip_extra_fields,
             normalize_keys=normalize_keys,
+            factory_memo=factory_memo,
         )
+
+    src_id = getattr(value, "_src_id", 0) if memo is not None else 0
+    if src_id > 0 and memo is not None:
+        mkey = (src_id, id(node))
+        cached = memo.get(mkey, _SENTINEL)
+        if cached is not _SENTINEL:
+            return cached
 
     kind = node.kind
     if kind == "union":
-        return _heal_union(
+        res = _heal_union(
             value,
             node,
             coerce_types=coerce_types,
@@ -727,9 +1092,12 @@ def _heal_recursive(
             strip_extra_fields=strip_extra_fields,
             normalize_keys=normalize_keys,
             depth=depth,
+            memo=memo,
+            factory_memo=factory_memo,
+            wrap_shared=wrap_shared,
         )
-    if kind == "object":
-        return _heal_object(
+    elif kind == "object":
+        res = _heal_object(
             value,
             node,
             coerce_types=coerce_types,
@@ -737,9 +1105,12 @@ def _heal_recursive(
             strip_extra_fields=strip_extra_fields,
             normalize_keys=normalize_keys,
             depth=depth,
+            memo=memo,
+            factory_memo=factory_memo,
+            wrap_shared=wrap_shared,
         )
-    if kind == "array":
-        return _heal_array(
+    elif kind == "array":
+        res = _heal_array(
             value,
             node,
             coerce_types=coerce_types,
@@ -747,19 +1118,160 @@ def _heal_recursive(
             strip_extra_fields=strip_extra_fields,
             normalize_keys=normalize_keys,
             depth=depth,
+            memo=memo,
+            factory_memo=factory_memo,
+            wrap_shared=wrap_shared,
         )
-    return _heal_scalar(
-        value,
-        node,
-        coerce_types=coerce_types,
-        fill_defaults=fill_defaults,
-    )
+    else:
+        res = _heal_scalar(
+            value,
+            node,
+            coerce_types=coerce_types,
+            fill_defaults=fill_defaults,
+            factory_memo=factory_memo,
+        )
+
+    if src_id > 0 and memo is not None:
+        wrapped = wrap_shared(res, src_id) if wrap_shared is not None else res
+        memo[(src_id, id(node))] = wrapped
+        return wrapped
+    return res
+
+
+def _choose_hydration_variant(value: Any, node: SchemaNode) -> SchemaNode | None:
+    exact = [v for v in node.variants if _matches_exactly(value, v)]
+    if exact:
+        if isinstance(value, dict) and len(exact) > 1:
+            return max(
+                exact,
+                key=lambda v: _score_object_variant(
+                    value, v, coerce_types=True, normalize_keys=True
+                ),
+            )
+        return exact[0]
+    if isinstance(value, dict):
+        obj_vars = [v for v in node.variants if v.kind == "object"]
+        if obj_vars:
+            return max(
+                obj_vars,
+                key=lambda v: _score_object_variant(
+                    value, v, coerce_types=True, normalize_keys=True
+                ),
+            )
+    if isinstance(value, list):
+        arr_vars = [v for v in node.variants if v.kind == "array"]
+        if arr_vars:
+            return arr_vars[0]
+    return None
+
+
+def _hydrate_iterative(root_val: Any, root_node: SchemaNode) -> Any:
+    """Explicit post-order stack hydrator for deeply nested dataclasses, enums, and containers."""
+    holder: list[Any] = [None]
+    work: list[tuple[bool, Any, SchemaNode, Any, Any]] = [
+        (False, root_val, root_node, holder, 0)
+    ]
+
+    while work:
+        is_post, val, node, parent, key = work.pop()
+        if is_post:
+            cls_post = node.target_cls
+            if isinstance(cls_post, type) and dataclasses.is_dataclass(cls_post):
+                parent[key] = cls_post(**val)
+            elif node.kind == "array":
+                if node.container_cls in (set, frozenset, tuple):
+                    try:
+                        parent[key] = node.container_cls(val)
+                    except TypeError:
+                        parent[key] = val
+                else:
+                    parent[key] = val
+            continue
+
+        if val is None:
+            parent[key] = None
+            continue
+
+        cls = node.target_cls
+        if cls is not None and hasattr(cls, "model_validate") and callable(cls.model_validate):
+            parent[key] = cls.model_validate(val)
+            continue
+
+        if isinstance(cls, type) and issubclass(cls, enum.Enum):
+            if isinstance(val, cls):
+                parent[key] = val
+            else:
+                try:
+                    parent[key] = cls(val)
+                except Exception:
+                    parent[key] = val
+            continue
+
+        if isinstance(cls, type) and dataclasses.is_dataclass(cls) and isinstance(val, dict):
+            kw_holder: dict[str, Any] = {}
+            work.append((True, kw_holder, node, parent, key))
+            fields_rev = list(dataclasses.fields(cls))
+            fields_rev.reverse()
+            for f in fields_rev:
+                if not f.init:
+                    continue
+                prop_node = node.properties.get(f.name)
+                if f.name in val:
+                    if prop_node is not None:
+                        kw_holder[f.name] = None
+                        work.append((False, val[f.name], prop_node, kw_holder, f.name))
+                    else:
+                        kw_holder[f.name] = val[f.name]
+                elif f.default is dataclasses.MISSING and f.default_factory is dataclasses.MISSING:
+                    synth = synthesize_default(prop_node) if prop_node is not None else None
+                    if prop_node is not None:
+                        kw_holder[f.name] = None
+                        work.append((False, synth, prop_node, kw_holder, f.name))
+                    else:
+                        kw_holder[f.name] = synth
+            continue
+
+        if node.kind == "array" and isinstance(val, list):
+            arr_holder: list[Any] = list(val)
+            work.append((True, arr_holder, node, parent, key))
+            prefix = node.prefix_items
+            for idx in range(len(arr_holder) - 1, -1, -1):
+                item_node = prefix[idx] if idx < len(prefix) else node.items
+                if item_node is not None:
+                    work.append((False, arr_holder[idx], item_node, arr_holder, idx))
+            continue
+
+        if node.kind == "object" and isinstance(val, dict):
+            obj_holder: dict[str, Any] = dict(val)
+            parent[key] = obj_holder
+            if node.properties or node.additional_properties is not None:
+                entries = list(val.items())
+                entries.reverse()
+                for k, v in entries:
+                    pnode = node.properties.get(k) or node.additional_properties
+                    if pnode is not None:
+                        work.append((False, v, pnode, obj_holder, k))
+            continue
+
+        if node.kind == "union":
+            chosen_var = _choose_hydration_variant(val, node)
+            if chosen_var is not None:
+                work.append((False, val, chosen_var, parent, key))
+            else:
+                parent[key] = val
+            continue
+
+        parent[key] = val
+
+    return holder[0]
 
 
 def _hydrate_instance(value: Any, node: SchemaNode, depth: int = 0) -> Any:
     """Hydrate dataclass, Enum, container, or duck-typed Pydantic v2 models."""
-    if value is None or depth >= _ITERATIVE_DEPTH_LIMIT:
-        return value
+    if value is None:
+        return None
+    if depth >= _ITERATIVE_DEPTH_LIMIT:
+        return _hydrate_iterative(value, node)
 
     cls = node.target_cls
     if cls is not None and hasattr(cls, "model_validate") and callable(cls.model_validate):
@@ -786,7 +1298,6 @@ def _hydrate_instance(value: Any, node: SchemaNode, depth: int = 0) -> Any:
                     else value[f.name]
                 )
             elif f.default is dataclasses.MISSING and f.default_factory is dataclasses.MISSING:
-                # Synthesize required init field when fill_defaults=False with return_instance=True
                 synth = synthesize_default(prop_node) if prop_node is not None else None
                 kwargs[f.name] = (
                     _hydrate_instance(synth, prop_node, depth + 1)
@@ -812,16 +1323,21 @@ def _hydrate_instance(value: Any, node: SchemaNode, depth: int = 0) -> Any:
                 return out
         return out
 
-    if node.kind == "object" and isinstance(value, dict) and node.additional_properties is not None:
-        return {
-            k: _hydrate_instance(v, node.additional_properties, depth + 1)
-            for k, v in value.items()
-        }
+    if node.kind == "object" and isinstance(value, dict):
+        if node.properties or node.additional_properties is not None:
+            out_obj: dict[str, Any] = {}
+            for k, v in value.items():
+                pnode = node.properties.get(k) or node.additional_properties
+                out_obj[k] = (
+                    _hydrate_instance(v, pnode, depth + 1) if pnode is not None else v
+                )
+            return out_obj
+        return value
 
     if node.kind == "union":
-        for variant in node.variants:
-            if _matches_exactly(value, variant):
-                return _hydrate_instance(value, variant, depth + 1)
+        chosen = _choose_hydration_variant(value, node)
+        if chosen is not None:
+            return _hydrate_instance(value, chosen, depth + 1)
 
     return value
 
@@ -835,6 +1351,9 @@ def heal_value(
     strip_extra_fields: bool = False,
     normalize_keys: bool = True,
     return_instance: bool = False,
+    memo: dict[tuple[int, int], Any] | None = None,
+    factory_memo: dict[int, Any] | None = None,
+    wrap_shared: Any | None = None,
 ) -> Any:
     """Recursively heal a parsed Python value against a compiled SchemaNode."""
     healed = _heal_recursive(
@@ -844,6 +1363,9 @@ def heal_value(
         fill_defaults=fill_defaults,
         strip_extra_fields=strip_extra_fields,
         normalize_keys=normalize_keys,
+        memo=memo,
+        factory_memo=factory_memo,
+        wrap_shared=wrap_shared,
     )
     if return_instance:
         return _hydrate_instance(healed, node)

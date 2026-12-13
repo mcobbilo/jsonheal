@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import enum
 import json
+import math
 import re
 from typing import Any
 
@@ -21,36 +22,54 @@ def _sanitize_utf8_str(s: str) -> str:
     return _SURROGATE_RE.sub("\ufffd", s) if _SURROGATE_RE.search(s) is not None else s
 
 
+def _is_nonfinite_float(val: Any) -> bool:
+    return type(val) is float and (math.isnan(val) or math.isinf(val))
+
+
 def _sanitize_surrogates_tree(val: Any) -> Any:
-    """Ensure strings containing raw lone UTF-16 surrogates encode cleanly to UTF-8."""
+    """Ensure strings and floats serialize cleanly to RFC 8259 UTF-8 JSON."""
     stack: list[Any] = [val]
-    has_surrogate = False
+    needs_fix = False
     while stack:
         cur = stack.pop()
         t = type(cur)
         if t is str:
             if _SURROGATE_RE.search(cur) is not None:
-                has_surrogate = True
+                needs_fix = True
+                break
+        elif t is float:
+            if math.isnan(cur) or math.isinf(cur):
+                needs_fix = True
                 break
         elif t is dict:
             for k, v in cur.items():
                 if type(k) is str and _SURROGATE_RE.search(k) is not None:
-                    has_surrogate = True
+                    needs_fix = True
+                    break
+                if _is_nonfinite_float(v):
+                    needs_fix = True
                     break
                 if type(v) in (str, dict, list):
                     stack.append(v)
-            if has_surrogate:
+            if needs_fix:
                 break
         elif t is list:
             for item in cur:
+                if _is_nonfinite_float(item):
+                    needs_fix = True
+                    break
                 if type(item) in (str, dict, list):
                     stack.append(item)
+            if needs_fix:
+                break
 
-    if not has_surrogate:
+    if not needs_fix:
         return val
 
     if type(val) is str:
         return _sanitize_utf8_str(val)
+    if _is_nonfinite_float(val):
+        return None
     if type(val) is dict:
         out_root: Any = {}
         work: list[tuple[Any, Any]] = [(val, out_root)]
@@ -68,6 +87,8 @@ def _sanitize_surrogates_tree(val: Any) -> Any:
                 tv = type(v)
                 if tv is str:
                     dst[sk] = _sanitize_utf8_str(v)
+                elif tv is float and (math.isnan(v) or math.isinf(v)):
+                    dst[sk] = None
                 elif tv is dict:
                     child: Any = {}
                     dst[sk] = child
@@ -83,6 +104,8 @@ def _sanitize_surrogates_tree(val: Any) -> Any:
                 tv = type(v)
                 if tv is str:
                     dst.append(_sanitize_utf8_str(v))
+                elif tv is float and (math.isnan(v) or math.isinf(v)):
+                    dst.append(None)
                 elif tv is dict:
                     child = {}
                     dst.append(child)
