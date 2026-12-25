@@ -101,8 +101,8 @@ wheels = [
 ]
 
 [[package]]
-name = "jsonheal"
-version = "0.1.0"
+name = "jsonhealer"
+version = "0.1.1"
 source = { editable = "." }
 
 [package.optional-dependencies]
