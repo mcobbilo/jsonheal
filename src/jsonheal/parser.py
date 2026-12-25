@@ -420,6 +420,20 @@ class IncrementalParser:
                                 dict.pop(cloned_m, tk, None)
                         fr.snap_temp_keys.clear()
                     fr.snap_mirror = cloned_m
+            elif fr.kind == _KIND_ARRAY and fr.snap_mirror is not None:
+                if fr.snap_mirror._mutated:
+                    fr.snap_mirror = None
+                    fr.snap_synced = 0
+                elif _GETREFCOUNT is not None and _GETREFCOUNT(fr.snap_mirror) == 2:
+                    while len(fr.snap_mirror) > fr.snap_synced:
+                        list.pop(fr.snap_mirror)
+                else:
+                    fr.snap_mirror = _CowList(
+                        list.__getitem__(fr.snap_mirror, slice(0, fr.snap_synced)),
+                        src_id=-fr.frame_id,
+                        shared=False,
+                        closed_len=fr.snap_synced,
+                    )
 
         child_clone: Any = _SENTINEL
         for idx in range(depth - 1, -1, -1):
@@ -486,38 +500,40 @@ class IncrementalParser:
                 open_last = has_open_child and bool(src) and src[-1] is open_child_obj
                 closed_len = len(src) - (1 if open_last else 0)
                 if frame.snap_mirror is None:
-                    mirror_l = [
-                        (
-                            _get_cow_snapshot(src[j], cache)
-                            if type(src[j]) in (dict, list)
-                            else src[j]
-                        )
-                        for j in range(closed_len)
-                    ]
+                    mirror_l = _CowList(
+                        [
+                            (
+                                _get_cow_snapshot(src[j], cache)
+                                if type(src[j]) in (dict, list)
+                                else src[j]
+                            )
+                            for j in range(closed_len)
+                        ],
+                        src_id=-frame.frame_id,
+                        shared=False,
+                        closed_len=closed_len,
+                    )
                     frame.snap_mirror = mirror_l
                     frame.snap_synced = closed_len
-                elif frame.snap_synced < closed_len:
+                else:
                     mirror_l = frame.snap_mirror
-                    for j in range(frame.snap_synced, closed_len):
-                        vj = src[j]
-                        mirror_l.append(
-                            _get_cow_snapshot(vj, cache)
-                            if type(vj) in (dict, list)
-                            else vj
-                        )
-                    frame.snap_synced = closed_len
+                    if frame.snap_synced < closed_len:
+                        for j in range(frame.snap_synced, closed_len):
+                            vj = src[j]
+                            list.append(
+                                mirror_l,
+                                _get_cow_snapshot(vj, cache)
+                                if type(vj) in (dict, list)
+                                else vj,
+                            )
+                        frame.snap_synced = closed_len
+                    mirror_l._closed_len = closed_len
 
-                l_out = _CowList(
-                    frame.snap_mirror,
-                    src_id=-frame.frame_id,
-                    shared=False,
-                    closed_len=closed_len,
-                )
                 if has_open_child and child_clone is not _SENTINEL:
-                    l_out.append(child_clone)
+                    list.append(mirror_l, child_clone)
                 if idx == depth - 1 and inflight is not _SENTINEL:
-                    l_out.append(inflight)
-                child_clone = l_out
+                    list.append(mirror_l, inflight)
+                child_clone = mirror_l
 
         return child_clone
 

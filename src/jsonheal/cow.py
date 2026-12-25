@@ -185,7 +185,7 @@ class _CowDict(dict[str, Any]):
 class _CowList(list[Any]):
     """Clone-on-Read copy-on-write list for O(1) multi-snapshot isolation."""
 
-    __slots__ = ("_backup", "_cache", "_closed_len", "_shared", "_src_id")
+    __slots__ = ("_backup", "_cache", "_closed_len", "_mutated", "_shared", "_src_id")
 
     def __init__(
         self,
@@ -202,6 +202,7 @@ class _CowList(list[Any]):
         self._closed_len = closed_len
         self._cache = cache
         self._backup: list[Any] | None = None
+        self._mutated = False
 
     def _detach_shared(self) -> None:
         self._backup = list(super().__iter__())
@@ -209,6 +210,7 @@ class _CowList(list[Any]):
             self._cache.pop(self._src_id, None)
             self._cache = None
         self._shared = False
+        self._mutated = True
 
     def __getitem__(self, index: SupportsIndex | slice) -> Any:
         if isinstance(index, slice):
@@ -219,67 +221,91 @@ class _CowList(list[Any]):
             if val._shared:
                 val = t(val, src_id=val._src_id, shared=False)
                 if not self._shared:
+                    self._mutated = True
                     super().__setitem__(index, val)
             elif val._backup is not None:
                 val = t(val._backup, src_id=val._src_id, shared=False)
                 if not self._shared:
+                    self._mutated = True
                     super().__setitem__(index, val)
         return val
 
     def __setitem__(self, index: Any, value: Any) -> None:
         if self._shared:
             self._detach_shared()
+        else:
+            self._mutated = True
         super().__setitem__(index, value)
 
     def __delitem__(self, index: Any) -> None:
         if self._shared:
             self._detach_shared()
+        else:
+            self._mutated = True
         super().__delitem__(index)
 
     def append(self, value: Any) -> None:
         if self._shared:
             self._detach_shared()
+        else:
+            self._mutated = True
         super().append(value)
 
     def extend(self, iterable: Any) -> None:
         if self._shared:
             self._detach_shared()
+        else:
+            self._mutated = True
         super().extend(iterable)
 
     def insert(self, index: SupportsIndex, value: Any) -> None:
         if self._shared:
             self._detach_shared()
+        else:
+            self._mutated = True
         super().insert(index, value)
 
     def remove(self, value: Any) -> None:
         if self._shared:
             self._detach_shared()
+        else:
+            self._mutated = True
         super().remove(value)
 
     def clear(self) -> None:
         if self._shared:
             self._detach_shared()
+        else:
+            self._mutated = True
         super().clear()
 
     def sort(self, *args: Any, **kwargs: Any) -> None:
         if self._shared:
             self._detach_shared()
+        else:
+            self._mutated = True
         super().sort(*args, **kwargs)
 
     def reverse(self) -> None:
         if self._shared:
             self._detach_shared()
+        else:
+            self._mutated = True
         super().reverse()
 
     def __iadd__(self, other: Iterable[Any]) -> _CowList:
         if self._shared:
             self._detach_shared()
+        else:
+            self._mutated = True
         super().__iadd__(other)
         return self
 
     def __imul__(self, other: SupportsIndex) -> _CowList:
         if self._shared:
             self._detach_shared()
+        else:
+            self._mutated = True
         super().__imul__(other)
         return self
 
@@ -299,6 +325,8 @@ class _CowList(list[Any]):
     def pop(self, index: SupportsIndex = -1) -> Any:
         if self._shared:
             self._detach_shared()
+        else:
+            self._mutated = True
         return _unshare_child(super().pop(index))
 
     def copy(self) -> _CowList:

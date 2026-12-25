@@ -19,9 +19,9 @@
 ## Installation
 
 ```bash
-pip install "jsonhealer @ git+https://github.com/mcobbilo/jsonheal.git@v0.2.1"
+pip install "jsonhealer @ git+https://github.com/mcobbilo/jsonheal.git@v0.2.2"
 # or with uv:
-uv add "jsonhealer @ git+https://github.com/mcobbilo/jsonheal.git@v0.2.1"
+uv add "jsonhealer @ git+https://github.com/mcobbilo/jsonheal.git@v0.2.2"
 ```
 
 The distribution package is named `jsonhealer`; the Python import package is `jsonheal` (`from jsonheal import repair, StreamRepairer`). Pre-built wheels and source tarballs are also attached to [GitHub Releases](https://github.com/mcobbilo/jsonheal/releases).
@@ -134,12 +134,28 @@ Measured on Apple Silicon (`arm64`, `benchmarks/bench_repair.py`) with a **51,34
 | Python 3.11 | **3.56 ms** | **8.4 ms** (`8.4 µs/chunk`) | **~36 ms** (`~2.8 µs/token`, `4.14x` / `4x` size) |
 | Python 3.12 | **3.51 ms** | **7.6 ms** (`7.6 µs/chunk`) | **~31 ms** (`~2.4 µs/token`, `4.02x` / `4x` size) |
 | Python 3.13 | **4.06 ms** | **8.4 ms** (`8.3 µs/chunk`) | **~36 ms** (`~2.8 µs/token`, `4.18x` / `4x` size) |
-| Python 3.14 | **2.92 ms** | **7.7 ms** (`7.6 µs/chunk`) | **~34 ms** (`~2.7 µs/token`, `3.98x` / `4x` size) |
+| Python 3.14 (`v0.2.2`) | **2.49 ms** | **6.42 ms** (`6.37 µs/chunk`) | **26.36 ms** (`2.05 µs/token`, `3.89x` / `4x` size) |
 
 Run locally with:
 
 ```bash
 uv run python benchmarks/bench_repair.py
+```
+
+### Comparison vs. `jiter` & `json-repair` (`v0.2.2`, Python 3.14 arm64)
+
+| Workload | `jsonheal` `v0.2.2` | `jiter` `0.21.0` (Rust) | `json-repair` `0.64.10` | stdlib `json.loads` |
+| --- | --- | --- | --- | --- |
+| Clean valid 54.1 KB JSON (`repair`) | **0.215 ms** (241 MB/s) | **0.060 ms** (864 MB/s) | 0.132 ms (392 MB/s) | 0.142 ms (363 MB/s) |
+| Malformed & truncated 51.3 KB LLM payload | **2.54 ms** (clean `dict`, 202 records) | Fails at byte 0 | 6.29 ms (`list` polluted by `[1]`) | Fails at byte 0 |
+| Clean truncated 43.4 KB JSON (single-shot) | 1.73 ms (137 records) | **0.042 ms** (997 MB/s) | 5.38 ms (137 records) | Fails |
+| Incremental streaming (505 × 86 B chunks, 43.4 KB) | **3.90 ms** (`7.73 µs/chunk`, O(N)) | 10.74 ms (O(N²) prefix loop) | 1,374.06 ms (O(N²) prefix loop) | N/A |
+
+On a 20-case live Gemini 2.5 Flash completion replay (prose, fences, `<think>` draft JSON, `<tool_call>` XML, real truncations; raw output with no pre-stripping), `jsonheal` achieved **20/20** syntax extraction and **19/20** typed schema hydration (zero runtime deps), `json-repair` achieved **19/20** syntax (leaking a `<think>` draft into a `list` on one case; schema mode rejects `dataclass`/`TypedDict` and requires optional `jsonschema`), and raw `jiter`/`json.loads` errored on all 20 wrappers. Reproduce Suites 1–3 locally:
+
+```bash
+uv run --isolated --no-project --with . --with jiter --with json-repair \
+    python -u benchmarks/bench_vs_competitors.py
 ```
 
 ---

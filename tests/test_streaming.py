@@ -262,3 +262,64 @@ def test_finalize_isolation_mutation_safe() -> None:
     out2 = sr.finalize()
     assert out2 == {"items": [1, 2]}
 
+
+def test_cow_list_retained_snapshots_isolated() -> None:
+    sr = StreamRepairer()
+    retained: list[dict[str, object]] = []
+    expected_prefixes: list[list[dict[str, int]]] = []
+
+    snap = sr.feed('{"items": [{"id": 0')
+    assert isinstance(snap, dict)
+    retained.append(snap)
+    expected_prefixes.append([{"id": 0}])
+
+    for i in range(1, 5):
+        snap = sr.feed(f'}} , {{"id": {i}')
+        assert isinstance(snap, dict)
+        retained.append(snap)
+        expected_prefixes.append([{"id": j} for j in range(i + 1)])
+
+    # Mutate both outer open array and inner element on earlier snapshots
+    retained[1]["items"].append({"id": 999})  # type: ignore[attr-defined]
+    retained[2]["items"][0]["id"] = -1  # type: ignore[index]
+
+    assert retained[0] == {"items": [{"id": 0}]}
+    assert retained[3] == {"items": expected_prefixes[3]}
+    assert retained[4] == {"items": expected_prefixes[4]}
+
+    final = sr.finalize()
+    assert final == {"items": [{"id": j} for j in range(5)]}
+
+
+@pytest.mark.parametrize(
+    "mutator",
+    [
+        lambda arr: arr.append(99),
+        lambda arr: arr.__setitem__(0, 99),
+        lambda arr: arr.pop(),
+        lambda arr: arr.clear(),
+        lambda arr: arr.extend([7, 8]),
+        lambda arr: arr.reverse(),
+        lambda arr: arr.sort(reverse=True),
+        lambda arr: arr.__iadd__([10]),
+    ],
+)
+def test_cow_list_mutations_do_not_corrupt_subsequent_snapshots(mutator: object) -> None:
+    sr = StreamRepairer()
+    snap1 = sr.feed('{"nums": [1, 3, 2')
+    assert isinstance(snap1, dict)
+    mutator(snap1["nums"])  # type: ignore[operator]
+
+    snap2 = sr.feed(", 4")
+    assert snap2 == {"nums": [1, 3, 2, 4]}
+    assert sr.finalize() == {"nums": [1, 3, 2, 4]}
+
+
+def test_cow_list_discarded_snapshot_wide_array_parity() -> None:
+    items = [{"id": i, "label": f"item_{i}"} for i in range(100)]
+    raw = json.dumps({"items": items})
+    sr = StreamRepairer()
+    for i in range(0, len(raw), 4):
+        sr.feed(raw[i : i + 4])
+    assert sr.finalize() == repair(raw)
+
