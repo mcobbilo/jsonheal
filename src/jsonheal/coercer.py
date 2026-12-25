@@ -49,6 +49,10 @@ def _canonical_key(key: str) -> str:
     return key.replace("_", "").replace("-", "").lower()
 
 
+def _wrapper_key(key: str) -> str:
+    return key.replace("_", "").replace("-", "").replace(" ", "").lower()
+
+
 def _clean_numeric_string(raw: str) -> str | None:
     s = raw.strip()
     if not s:
@@ -539,8 +543,41 @@ def _prepare_object_dict(
     working: dict[str, Any] = (
         dict(dict.items(value)) if type(value) is not dict else dict(value)
     )
-    if normalize_keys and node.properties:
-        alias_map = _get_key_alias_map(node)
+    alias_map: dict[str, str] | None = (
+        _get_key_alias_map(node) if normalize_keys and node.properties else None
+    )
+
+    # Conservative single-key schema-name wrapper unwrapping (e.g. {"TradeAlert": {...}}).
+    if node.properties and node.schema_name and len(working) == 1:
+        ((only_key, only_val),) = working.items()
+        if (
+            isinstance(only_key, str)
+            and isinstance(only_val, dict)
+            and only_key not in node.properties
+            and (alias_map is None or _canonical_key(only_key) not in alias_map)
+        ):
+            if normalize_keys:
+                target_wrap = _wrapper_key(node.schema_name)
+                key_matches = bool(target_wrap) and _wrapper_key(only_key) == target_wrap
+            else:
+                key_matches = only_key == node.schema_name
+            if key_matches and (
+                not only_val
+                or any(
+                    ik in node.properties
+                    or (
+                        alias_map is not None
+                        and isinstance(ik, str)
+                        and _canonical_key(ik) in alias_map
+                    )
+                    for ik in only_val
+                )
+            ):
+                working = (
+                    dict(dict.items(only_val)) if type(only_val) is not dict else dict(only_val)
+                )
+
+    if alias_map is not None:
         remapped: dict[str, Any] = {}
         for k, v in working.items():
             if k in node.properties:

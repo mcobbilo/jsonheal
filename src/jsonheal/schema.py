@@ -49,6 +49,7 @@ class SchemaNode:
     literal_enum_map: dict[Any, enum.Enum] | None = None
     extra_key_aliases: dict[str, str] | None = None
     key_alias_map: dict[str, str] | None = None
+    schema_name: str | None = None
     _placeholder_src: SchemaNode | None = None
     _all_of_sources: tuple[SchemaNode, ...] = ()
 
@@ -73,6 +74,7 @@ def _copy_node_into(src: SchemaNode, dst: SchemaNode) -> None:
     dst.literal_enum_map = src.literal_enum_map
     dst.extra_key_aliases = src.extra_key_aliases
     dst.key_alias_map = src.key_alias_map
+    dst.schema_name = src.schema_name
     dst._all_of_sources = src._all_of_sources
     dst._placeholder_src = None
 
@@ -120,6 +122,8 @@ def _resolve_placeholders(root: SchemaNode) -> None:
             if cur.extra_key_aliases is None:
                 cur.extra_key_aliases = src.extra_key_aliases
             cur.key_alias_map = src.key_alias_map
+            if cur.schema_name is None:
+                cur.schema_name = src.schema_name
             cur._placeholder_src = None
         elif src is cur:
             cur._placeholder_src = None
@@ -130,6 +134,7 @@ def _resolve_placeholders(root: SchemaNode) -> None:
             merged_kind = cur.kind
             merged_addl = cur.additional_properties
             merged_forbid = cur.forbid_extra
+            merged_name = cur.schema_name
             for sn in cur._all_of_sources:
                 real_sn = sn
                 while (
@@ -145,6 +150,8 @@ def _resolve_placeholders(root: SchemaNode) -> None:
                     merged_addl = real_sn.additional_properties
                 if real_sn.forbid_extra:
                     merged_forbid = True
+                if merged_name is None and real_sn.schema_name is not None:
+                    merged_name = real_sn.schema_name
             if merged_props or merged_req:
                 merged_kind = "object"
             cur.kind = merged_kind
@@ -152,6 +159,7 @@ def _resolve_placeholders(root: SchemaNode) -> None:
             cur.required = merged_req
             cur.additional_properties = merged_addl
             cur.forbid_extra = merged_forbid
+            cur.schema_name = merged_name
             cur._all_of_sources = ()
 
         for prop in cur.properties.values():
@@ -265,6 +273,13 @@ def _compile_json_schema(
                         )
                         if aliases:
                             compiled_target.extra_key_aliases = aliases
+                if (
+                    compiled_target.schema_name is None
+                    and (ref.startswith("#/$defs/") or ref.startswith("#/definitions/"))
+                ):
+                    def_name = ref.rsplit("/", 1)[-1]
+                    if def_name:
+                        compiled_target.schema_name = def_name
                 _copy_node_into(compiled_target, placeholder)
             else:
                 placeholder._placeholder_src = None
@@ -272,6 +287,11 @@ def _compile_json_schema(
         if "default" in schema:
             return replace(target_node, has_default=True, default_value=schema["default"])
         return target_node
+
+    raw_title = schema.get("title")
+    title_name = (
+        raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else None
+    )
 
     node: SchemaNode | None = None
 
@@ -303,6 +323,7 @@ def _compile_json_schema(
             merged_kind = "any"
             merged_addl: SchemaNode | None = None
             merged_forbid = False
+            merged_name = title_name
             has_pending = False
             for sub_node in sub_nodes:
                 if sub_node._placeholder_src is not None:
@@ -315,6 +336,8 @@ def _compile_json_schema(
                     merged_addl = sub_node.additional_properties
                 if sub_node.forbid_extra:
                     merged_forbid = True
+                if merged_name is None and sub_node.schema_name is not None:
+                    merged_name = sub_node.schema_name
             if merged_props or merged_req:
                 merged_kind = "object"
             node = SchemaNode(
@@ -323,6 +346,7 @@ def _compile_json_schema(
                 required=merged_req,
                 additional_properties=merged_addl,
                 forbid_extra=merged_forbid,
+                schema_name=merged_name,
                 _all_of_sources=tuple(sub_nodes) if has_pending else (),
             )
     elif "anyOf" in schema or "oneOf" in schema:
@@ -403,6 +427,7 @@ def _compile_json_schema(
                     required=req_set,
                     additional_properties=addl_node,
                     forbid_extra=(addl is False),
+                    schema_name=title_name,
                 )
             elif kind == "array":
                 items_raw = schema.get("items")
@@ -530,7 +555,8 @@ def _safe_type_hints(cls: Any) -> dict[str, Any]:
 
 
 def _compile_typed_dict(cls: Any, seen: dict[type[Any], SchemaNode]) -> SchemaNode:
-    placeholder = SchemaNode(kind="object")
+    cname = getattr(cls, "__name__", None) or None
+    placeholder = SchemaNode(kind="object", schema_name=cname)
     placeholder._placeholder_src = placeholder
     seen[cls] = placeholder
     hints = _safe_type_hints(cls)
@@ -549,13 +575,14 @@ def _compile_typed_dict(cls: Any, seen: dict[type[Any], SchemaNode]) -> SchemaNo
         elif name in raw_req or (name not in raw_opt and getattr(cls, "__total__", True)):
             req.add(name)
 
-    compiled = SchemaNode(kind="object", properties=props, required=req)
+    compiled = SchemaNode(kind="object", properties=props, required=req, schema_name=cname)
     _copy_node_into(compiled, placeholder)
     return placeholder
 
 
 def _compile_dataclass(cls: type[Any], seen: dict[type[Any], SchemaNode]) -> SchemaNode:
-    placeholder = SchemaNode(kind="object", target_cls=cls)
+    cname = getattr(cls, "__name__", None) or None
+    placeholder = SchemaNode(kind="object", target_cls=cls, schema_name=cname)
     placeholder._placeholder_src = placeholder
     seen[cls] = placeholder
     hints = _safe_type_hints(cls)
@@ -576,7 +603,13 @@ def _compile_dataclass(cls: type[Any], seen: dict[type[Any], SchemaNode]) -> Sch
             req.add(f.name)
         props[f.name] = field_node
 
-    compiled = SchemaNode(kind="object", properties=props, required=req, target_cls=cls)
+    compiled = SchemaNode(
+        kind="object",
+        properties=props,
+        required=req,
+        target_cls=cls,
+        schema_name=cname,
+    )
     _copy_node_into(compiled, placeholder)
     return placeholder
 
@@ -765,7 +798,17 @@ def _compile_root_json_schema(
 def _attach_pydantic_duck_metadata(compiled: SchemaNode, schema_cls: Any) -> SchemaNode:
     """Attach target_cls and any duck-typed model_fields alias mappings (zero pydantic import)."""
     extra_aliases = _extract_field_alias_pairs(schema_cls, compiled.properties)
-    return replace(compiled, target_cls=schema_cls, extra_key_aliases=extra_aliases)
+    sname = (
+        compiled.schema_name
+        if compiled.schema_name is not None
+        else (getattr(schema_cls, "__name__", None) or None)
+    )
+    return replace(
+        compiled,
+        target_cls=schema_cls,
+        extra_key_aliases=extra_aliases,
+        schema_name=sname,
+    )
 
 
 def compile_schema(schema: Any) -> SchemaNode:

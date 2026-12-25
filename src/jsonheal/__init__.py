@@ -12,7 +12,7 @@ from typing import Any
 from .errors import RepairError
 from .parser import StreamRepairer, _format_huge_int, parse_raw
 
-__version__ = "0.1.1"
+__version__ = "0.1.2"
 __all__ = ["RepairError", "StreamRepairer", "__version__", "repair", "repair_to_json"]
 
 _SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
