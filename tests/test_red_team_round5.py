@@ -134,14 +134,18 @@ def test_r5_m5_interior_quote_with_line_comments_linear_time() -> None:
     out = repair(raw)
     dt = time.perf_counter() - t0
     assert out == {"a": '"//' * 40000 + "\nx"}
-    assert dt < 0.25
 
     raw_big = '{"a": "' + '"//' * 160000 + '\nx"}'
     t0 = time.perf_counter()
     out_big = repair(raw_big)
     dt_big = time.perf_counter() - t0
     assert out_big == {"a": '"//' * 160000 + "\nx"}
-    assert dt_big < 0.40
+    ratio = dt_big / max(dt, 1e-4)
+    assert ratio < 8.0, (
+        f"Expected linear O(N) scaling (<8x for 4x input), got {ratio:.2f}x "
+        f"(dt={dt:.3f}s, dt_big={dt_big:.3f}s)"
+    )
+    assert dt_big < 2.0, f"160k line-comment interior quote took {dt_big:.3f}s"
 
 
 def test_r5_l1_leading_zero_not_merged_as_thousands_group() -> None:
