@@ -56,6 +56,17 @@ Issues = "https://github.com/mcobbilo/jsonheal/issues"
 [tool.hatch.build.targets.wheel]
 packages = ["src/jsonheal"]
 
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src",
+    "/tests",
+    "/benchmarks",
+    "/README.md",
+    "/LICENSE",
+    "/SPEC.md",
+    "/pyproject.toml",
+]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-v --tb=short --strict-markers"
