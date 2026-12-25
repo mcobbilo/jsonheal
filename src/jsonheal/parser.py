@@ -93,6 +93,7 @@ _PHASE_POST_PRIMITIVE_SCAN = 3
 _PHASE_POST_CANDIDATE_SCAN = 4
 _PHASE_SPECULATIVE_JSON = 5
 _PHASE_DONE = 6
+_PHASE_SKIP_THINK = 7
 
 _COMMENT_NONE = 0
 _COMMENT_LINE = 1
@@ -930,6 +931,8 @@ class IncrementalParser:
         "_saw_leading_prose",
         "_saw_strong_kv",
         "_stack",
+        "_think_close_tag",
+        "_think_return_phase",
         "_tuple_depth",
         "_waiting_bw",
     )
@@ -940,6 +943,8 @@ class IncrementalParser:
         self._pos = 0
         self._phase = _PHASE_PRE_ROOT
         self._comment_mode = _COMMENT_NONE
+        self._think_close_tag = ""
+        self._think_return_phase = _PHASE_PRE_ROOT
 
         # Root-detection bookkeeping
         self._saw_leading_prose = False
@@ -974,6 +979,8 @@ class IncrementalParser:
         self._pos = 0
         self._phase = _PHASE_PRE_ROOT
         self._comment_mode = _COMMENT_NONE
+        self._think_close_tag = ""
+        self._think_return_phase = _PHASE_PRE_ROOT
         self._saw_leading_prose = False
         self._in_fence = False
         self._saw_kv_pair = False
@@ -1118,6 +1125,9 @@ class IncrementalParser:
                     break
             elif phase == _PHASE_SKIP_FENCE:
                 if not self._step_skip_fence(eof):
+                    break
+            elif phase == _PHASE_SKIP_THINK:
+                if not self._step_skip_think(eof):
                     break
             elif phase in (_PHASE_IN_JSON, _PHASE_SPECULATIVE_JSON):
                 if not self._step_json(eof):
@@ -1446,6 +1456,56 @@ class IncrementalParser:
         self._phase = _PHASE_PRE_ROOT
         return True
 
+    def _step_skip_think(self, eof: bool) -> bool:
+        buf = self._buf
+        n = len(buf)
+        close_tag = self._think_close_tag
+        tag_len = len(close_tag)
+        idx = self._pos
+        while True:
+            slash = buf.find("</", idx)
+            if slash == -1:
+                if not eof:
+                    keep = n - 1 if (n > self._pos and buf[-1] == "<") else n
+                    self._pos = keep
+                    return False
+                self._pos = n
+                self._phase = self._think_return_phase
+                return False
+            if slash + tag_len <= n:
+                if buf[slash : slash + tag_len].lower() == close_tag:
+                    self._pos = slash + tag_len
+                    self._phase = self._think_return_phase
+                    return True
+                idx = slash + 2
+                continue
+            if not eof and close_tag.startswith(buf[slash:n].lower()):
+                self._pos = slash
+                return False
+            idx = slash + 2
+
+    def _handle_think_open_at_pos(self, eof: bool) -> tuple[bool, bool]:
+        """Handle '<' at self._pos for <think>/<thinking>. Returns (progressed, entered_think)."""
+        buf = self._buf
+        rem_low = buf[self._pos : self._pos + 11].lower()
+        if rem_low.startswith("<think>"):
+            self._pos += 7
+            self._think_close_tag = "</think>"
+            self._think_return_phase = self._phase
+            self._phase = _PHASE_SKIP_THINK
+            return True, True
+        if rem_low.startswith("<thinking>"):
+            self._pos += 10
+            self._think_close_tag = "</thinking>"
+            self._think_return_phase = self._phase
+            self._phase = _PHASE_SKIP_THINK
+            return True, True
+        if not eof and (
+            "<think>".startswith(rem_low) or "<thinking>".startswith(rem_low)
+        ):
+            return False, False
+        return True, False
+
     def _handle_fence_at_pos(self, eof: bool) -> tuple[bool, bool]:
         """Handle ``` at self._pos. Returns (progressed, entered_json)."""
         buf = self._buf
@@ -1558,6 +1618,13 @@ class IncrementalParser:
                 progressed, _entered = self._handle_fence_at_pos(eof)
                 return progressed
 
+            if ch == "<":
+                progressed, entered = self._handle_think_open_at_pos(eof)
+                if not progressed:
+                    return False
+                if entered:
+                    return True
+
             if ch == "{" or (ch == "[" and self._root_hint != "object"):
                 self._pos += 1
                 self._begin_container(ch, speculative=False)
@@ -1581,7 +1648,7 @@ class IncrementalParser:
             self._saw_leading_prose = True
             nxt = self._pos + 1
             best = n
-            for needle in ("{", "[", "`", "/"):
+            for needle in ("{", "[", "`", "/", "<"):
                 idx = buf.find(needle, nxt)
                 if idx != -1 and idx < best:
                     best = idx
@@ -1682,6 +1749,13 @@ class IncrementalParser:
                     self._saved_candidate_strong = False
                 return progressed
 
+            if ch == "<":
+                progressed, entered = self._handle_think_open_at_pos(eof)
+                if not progressed:
+                    return False
+                if entered:
+                    return True
+
             if not self._saved_candidate_strong and (
                 ch == "{" or (ch == "[" and self._root_hint != "object")
             ):
@@ -1692,7 +1766,7 @@ class IncrementalParser:
             nxt = self._pos + 1
             best = n
             needles: tuple[str, ...] = (
-                ("`", "/") if self._saved_candidate_strong else ("{", "[", "`", "/")
+                ("`", "/", "<") if self._saved_candidate_strong else ("{", "[", "`", "/", "<")
             )
             for needle in needles:
                 idx = buf.find(needle, nxt)
@@ -2439,6 +2513,7 @@ class IncrementalParser:
                 _PHASE_POST_PRIMITIVE_SCAN,
                 _PHASE_POST_CANDIDATE_SCAN,
                 _PHASE_SKIP_FENCE,
+                _PHASE_SKIP_THINK,
             )
             and (pos < n or eof)
         )
