@@ -1,14 +1,38 @@
-"""Stack-based incremental JSON parser, syntax healer, and StreamRepairer."""
+"""Stack-based incremental JSON parser and syntax healer."""
 
 from __future__ import annotations
 
-import math
-import re
 import sys
-from collections.abc import Iterable, Iterator
-from dataclasses import dataclass
-from typing import Any, SupportsIndex
+from typing import Any
 
+from .cow import (
+    _ARR_AFTER_VALUE,
+    _ARR_EXPECT_VALUE_OR_END,
+    _KIND_ARRAY,
+    _KIND_OBJECT,
+    _OBJ_AFTER_VALUE,
+    _OBJ_EXPECT_COLON,
+    _OBJ_EXPECT_KEY_OR_END,
+    _OBJ_EXPECT_VALUE,
+    _SENTINEL,
+    ContainerFrame,
+    _CowDict,
+    _CowList,
+    _get_cow_snapshot,
+)
+from .diagnostics import (
+    _RF_FIXED_MISMATCHED_CLOSER,
+    _RF_FIXED_PYTHON_LITERAL,
+    _RF_FIXED_SINGLE_QUOTES,
+    _RF_FIXED_TRAILING_COMMA,
+    _RF_FIXED_UNQUOTED_KEY,
+    _RF_SKIPPED_PROSE,
+    _RF_SKIPPED_THINK,
+    _RF_STRIPPED_COMMENT,
+    _RF_STRIPPED_FENCE,
+    _RF_TRUNCATED_EOF,
+    _RF_TRUNCATED_NUMBER,
+)
 from .errors import RepairError
 from .lexer import (
     BAREWORD_RE,
@@ -16,75 +40,41 @@ from .lexer import (
     CTX_OBJECT_KEY,
     CTX_OBJECT_VALUE,
     CTX_ROOT_PRIMITIVE,
-    MULTIWORD_WORD_RE,
     SCAN_PAUSED,
     UNQUOTED_KEY_RE,
-    URL_TAIL_RE,
     WAIT_BLOCK_COMMENT,
     WAIT_LINE_COMMENT,
     WAIT_NONE,
     WAIT_WS,
     WS_RE,
     StringScannerState,
-    _skip_horiz_ws,
     _skip_ws_and_comments,
     scan_string_step,
 )
+from .tokens import (
+    _EOF_KEYWORD_PREFIXES,
+    _EXACT_KEYWORDS,
+    _NUM_CHARS_RE,
+    _format_huge_int,
+    _is_eof_tail,
+    _is_root_primitive_starter,
+    _is_short_int_head,
+    _is_value_starter,
+    _parse_huge_int,
+    _resolve_bareword,
+    _resolve_root_bareword,
+    _scan_value_token,
+    _should_pause_eof_kw_prefix,
+)
 
-_SENTINEL = object()
-
-_EXACT_KEYWORDS: dict[str, Any] = {
-    "true": True,
-    "True": True,
-    "false": False,
-    "False": False,
-    "null": None,
-    "None": None,
-    "undefined": None,
-    "NaN": None,
-    "nan": None,
-    "Infinity": None,
-    "-Infinity": None,
-    "+Infinity": None,
-    "inf": None,
-    "-inf": None,
-    "+inf": None,
-}
-
-# Unambiguous truncated keyword prefixes completed at EOF / truncation boundary.
-_EOF_KEYWORD_PREFIXES: dict[str, Any] = {
-    "t": True,
-    "tr": True,
-    "tru": True,
-    "T": True,
-    "Tr": True,
-    "Tru": True,
-    "f": False,
-    "fa": False,
-    "fal": False,
-    "fals": False,
-    "F": False,
-    "Fa": False,
-    "Fal": False,
-    "Fals": False,
-    "n": None,
-    "nu": None,
-    "nul": None,
-    "N": None,
-    "No": None,
-    "Non": None,
-}
-
-# Integer constants replace Enum classes for minimal overhead on Python 3.10-3.14.
-_KIND_OBJECT = 0
-_KIND_ARRAY = 1
-
-_OBJ_EXPECT_KEY_OR_END = 0
-_OBJ_EXPECT_COLON = 1
-_OBJ_EXPECT_VALUE = 2
-_OBJ_AFTER_VALUE = 3
-_ARR_EXPECT_VALUE_OR_END = 4
-_ARR_AFTER_VALUE = 5
+__all__ = [
+    "IncrementalParser",
+    "StreamRepairer",
+    "_format_huge_int",
+    "_parse_huge_int",
+    "parse_raw",
+    "parse_raw_with_flags",
+]
 
 _PHASE_PRE_ROOT = 0
 _PHASE_SKIP_FENCE = 1
@@ -99,806 +89,7 @@ _COMMENT_NONE = 0
 _COMMENT_LINE = 1
 _COMMENT_BLOCK = 2
 
-_NUM_CHARS_RE = re.compile(r"[0-9eE.+\-_]+")
 _GETREFCOUNT = getattr(sys, "getrefcount", None)
-
-
-def _unshare_child(val: Any) -> Any:
-    t = type(val)
-    if t is _CowDict:
-        if val._shared:
-            return _CowDict(val, src_id=val._src_id, shared=False)
-        if val._backup is not None:
-            return _CowDict(val._backup, src_id=val._src_id, shared=False)
-    elif t is _CowList:
-        if val._shared:
-            return _CowList(val, src_id=val._src_id, shared=False)
-        if val._backup is not None:
-            return _CowList(val._backup, src_id=val._src_id, shared=False)
-    return val
-
-
-class _CowDict(dict[str, Any]):
-    """Clone-on-Read copy-on-write dict for O(1) multi-snapshot isolation."""
-
-    __slots__ = ("_backup", "_cache", "_mutated", "_shared", "_src_id")
-
-    def __init__(
-        self,
-        data: Any = (),
-        *,
-        src_id: int = 0,
-        shared: bool = False,
-        cache: dict[int, Any] | None = None,
-    ) -> None:
-        super().__init__(data)
-        self._src_id = src_id
-        self._shared = shared
-        self._cache = cache
-        self._backup: dict[str, Any] | None = None
-        self._mutated = False
-
-    def _detach_shared(self) -> None:
-        self._backup = dict(super().items())
-        if self._cache is not None and self._src_id > 0:
-            self._cache.pop(self._src_id, None)
-            self._cache = None
-        self._shared = False
-        self._mutated = True
-
-    def _unshare_all_children(self) -> None:
-        for k, v in super().items():
-            t = type(v)
-            if t is _CowDict or t is _CowList:
-                if v._shared:
-                    self._mutated = True
-                    super().__setitem__(k, t(v, src_id=v._src_id, shared=False))
-                elif v._backup is not None:
-                    self._mutated = True
-                    super().__setitem__(k, t(v._backup, src_id=v._src_id, shared=False))
-
-    def __getitem__(self, key: str) -> Any:
-        val = super().__getitem__(key)
-        t = type(val)
-        if t is _CowDict or t is _CowList:
-            if val._shared:
-                val = t(val, src_id=val._src_id, shared=False)
-                if not self._shared:
-                    self._mutated = True
-                    super().__setitem__(key, val)
-            elif val._backup is not None:
-                val = t(val._backup, src_id=val._src_id, shared=False)
-                if not self._shared:
-                    self._mutated = True
-                    super().__setitem__(key, val)
-        return val
-
-    def __setitem__(self, key: str, value: Any) -> None:
-        if self._shared:
-            self._detach_shared()
-        else:
-            self._mutated = True
-        super().__setitem__(key, value)
-
-    def __delitem__(self, key: str) -> None:
-        if self._shared:
-            self._detach_shared()
-        else:
-            self._mutated = True
-        super().__delitem__(key)
-
-    def clear(self) -> None:
-        if self._shared:
-            self._detach_shared()
-        else:
-            self._mutated = True
-        super().clear()
-
-    def update(self, *args: Any, **kwargs: Any) -> None:
-        if self._shared:
-            self._detach_shared()
-        else:
-            self._mutated = True
-        super().update(*args, **kwargs)
-
-    def get(self, key: str, default: Any = None) -> Any:
-        if key in self:
-            return self[key]
-        return default
-
-    def setdefault(self, key: str, default: Any = None) -> Any:
-        if key in self:
-            return self[key]
-        if self._shared:
-            self._detach_shared()
-        else:
-            self._mutated = True
-        super().__setitem__(key, default)
-        return default
-
-    def pop(self, *args: Any) -> Any:
-        if self._shared:
-            self._detach_shared()
-        else:
-            self._mutated = True
-        return _unshare_child(super().pop(*args))
-
-    def popitem(self) -> tuple[str, Any]:
-        if self._shared:
-            self._detach_shared()
-        else:
-            self._mutated = True
-        k, val = super().popitem()
-        return k, _unshare_child(val)
-
-    def __ior__(self, other: Any, /) -> _CowDict:  # type: ignore[misc, override]
-        if self._shared:
-            self._detach_shared()
-        else:
-            self._mutated = True
-        super().__ior__(other)
-        return self
-
-    def __or__(self, other: dict[Any, Any], /) -> dict[Any, Any]:
-        base: dict[Any, Any] = {k: _unshare_child(v) for k, v in super().items()}
-        return base | other
-
-    def __ror__(self, other: dict[Any, Any], /) -> dict[Any, Any]:
-        rhs: dict[Any, Any] = {k: _unshare_child(v) for k, v in super().items()}
-        return other | rhs
-
-    def values(self) -> Any:
-        self._unshare_all_children()
-        return super().values()
-
-    def items(self) -> Any:
-        self._unshare_all_children()
-        return super().items()
-
-    def copy(self) -> _CowDict:
-        return _CowDict(self, src_id=self._src_id, shared=False)
-
-    def __deepcopy__(self, memo: Any) -> Any:
-        return _clone_json(self)
-
-    def __reduce__(self) -> tuple[Any, ...]:
-        return (dict, (), None, None, iter(super().items()))
-
-
-class _CowList(list[Any]):
-    """Clone-on-Read copy-on-write list for O(1) multi-snapshot isolation."""
-
-    __slots__ = ("_backup", "_cache", "_closed_len", "_shared", "_src_id")
-
-    def __init__(
-        self,
-        data: Any = (),
-        *,
-        src_id: int = 0,
-        shared: bool = False,
-        closed_len: int = 0,
-        cache: dict[int, Any] | None = None,
-    ) -> None:
-        super().__init__(list.__iter__(data) if type(data) is _CowList else data)
-        self._src_id = src_id
-        self._shared = shared
-        self._closed_len = closed_len
-        self._cache = cache
-        self._backup: list[Any] | None = None
-
-    def _detach_shared(self) -> None:
-        self._backup = list(super().__iter__())
-        if self._cache is not None and self._src_id > 0:
-            self._cache.pop(self._src_id, None)
-            self._cache = None
-        self._shared = False
-
-    def __getitem__(self, index: SupportsIndex | slice) -> Any:
-        if isinstance(index, slice):
-            return [_unshare_child(x) for x in super().__getitem__(index)]
-        val = super().__getitem__(index)
-        t = type(val)
-        if t is _CowDict or t is _CowList:
-            if val._shared:
-                val = t(val, src_id=val._src_id, shared=False)
-                if not self._shared:
-                    super().__setitem__(index, val)
-            elif val._backup is not None:
-                val = t(val._backup, src_id=val._src_id, shared=False)
-                if not self._shared:
-                    super().__setitem__(index, val)
-        return val
-
-    def __setitem__(self, index: Any, value: Any) -> None:
-        if self._shared:
-            self._detach_shared()
-        super().__setitem__(index, value)
-
-    def __delitem__(self, index: Any) -> None:
-        if self._shared:
-            self._detach_shared()
-        super().__delitem__(index)
-
-    def append(self, value: Any) -> None:
-        if self._shared:
-            self._detach_shared()
-        super().append(value)
-
-    def extend(self, iterable: Any) -> None:
-        if self._shared:
-            self._detach_shared()
-        super().extend(iterable)
-
-    def insert(self, index: SupportsIndex, value: Any) -> None:
-        if self._shared:
-            self._detach_shared()
-        super().insert(index, value)
-
-    def remove(self, value: Any) -> None:
-        if self._shared:
-            self._detach_shared()
-        super().remove(value)
-
-    def clear(self) -> None:
-        if self._shared:
-            self._detach_shared()
-        super().clear()
-
-    def sort(self, *args: Any, **kwargs: Any) -> None:
-        if self._shared:
-            self._detach_shared()
-        super().sort(*args, **kwargs)
-
-    def reverse(self) -> None:
-        if self._shared:
-            self._detach_shared()
-        super().reverse()
-
-    def __iadd__(self, other: Iterable[Any]) -> _CowList:
-        if self._shared:
-            self._detach_shared()
-        super().__iadd__(other)
-        return self
-
-    def __imul__(self, other: SupportsIndex) -> _CowList:
-        if self._shared:
-            self._detach_shared()
-        super().__imul__(other)
-        return self
-
-    def __add__(self, other: list[Any]) -> list[Any]:
-        return [_unshare_child(x) for x in super().__iter__()] + list(other)
-
-    def __mul__(self, other: SupportsIndex) -> list[Any]:
-        return [_unshare_child(x) for x in super().__iter__()] * int(other)
-
-    def __rmul__(self, other: SupportsIndex) -> list[Any]:
-        return [_unshare_child(x) for x in super().__iter__()] * int(other)
-
-    def __iter__(self) -> Iterator[Any]:
-        for i in range(len(self)):
-            yield self[i]
-
-    def pop(self, index: SupportsIndex = -1) -> Any:
-        if self._shared:
-            self._detach_shared()
-        return _unshare_child(super().pop(index))
-
-    def copy(self) -> _CowList:
-        return _CowList(self, src_id=self._src_id, shared=False)
-
-    def __deepcopy__(self, memo: Any) -> Any:
-        return _clone_json(self)
-
-    def __reduce__(self) -> tuple[Any, ...]:
-        return (list, (), None, iter(super().__iter__()))
-
-
-def _get_cow_snapshot(root: Any, cache: dict[int, Any]) -> Any:
-    """Iteratively build or fetch cached shared _CowDict/_CowList for a closed subtree."""
-    rt = type(root)
-    if rt is not dict and rt is not list:
-        return root
-    rid = id(root)
-    cached = cache.get(rid)
-    if cached is not None:
-        return cached
-
-    post_stack: list[tuple[Any, bool]] = [(root, False)]
-    while post_stack:
-        cur, visited = post_stack.pop()
-        cid = id(cur)
-        if cid in cache:
-            continue
-        ct = type(cur)
-        if not visited:
-            post_stack.append((cur, True))
-            if ct is dict:
-                for v in cur.values():
-                    if type(v) in (dict, list) and id(v) not in cache:
-                        post_stack.append((v, False))
-            else:
-                for v in cur:
-                    if type(v) in (dict, list) and id(v) not in cache:
-                        post_stack.append((v, False))
-        else:
-            if ct is dict:
-                d_copy = {
-                    k: (cache[id(v)] if type(v) in (dict, list) else v)
-                    for k, v in cur.items()
-                }
-                cache[cid] = _CowDict(d_copy, src_id=cid, shared=True, cache=cache)
-            else:
-                l_copy = [
-                    (cache[id(v)] if type(v) in (dict, list) else v)
-                    for v in cur
-                ]
-                cache[cid] = _CowList(l_copy, src_id=cid, shared=True, cache=cache)
-
-    return cache[rid]
-
-
-def _wrap_shared_healed(root: Any, src_id: int) -> Any:
-    """Wrap a healed subtree in _CowDict/_CowList for StreamRepairer isolation."""
-    if src_id == 0:
-        if type(root) is dict:
-            return _CowDict(root, shared=False)
-        if type(root) is list:
-            return _CowList(root, shared=False)
-        return root
-    rt = type(root)
-    if (rt is _CowDict or rt is _CowList) and root._shared:
-        return root
-    if not isinstance(root, (dict, list)):
-        return root
-
-    local_map: dict[int, Any] = {}
-    post_stack: list[tuple[Any, bool]] = [(root, False)]
-    while post_stack:
-        cur, visited = post_stack.pop()
-        cid = id(cur)
-        if cid in local_map:
-            continue
-        ct = type(cur)
-        if (ct is _CowDict or ct is _CowList) and cur._shared:
-            local_map[cid] = cur
-            continue
-        if not visited:
-            post_stack.append((cur, True))
-            if isinstance(cur, dict):
-                for v in cur.values():
-                    if isinstance(v, (dict, list)) and id(v) not in local_map:
-                        post_stack.append((v, False))
-            else:
-                for v in cur:
-                    if isinstance(v, (dict, list)) and id(v) not in local_map:
-                        post_stack.append((v, False))
-        else:
-            tag_id = src_id if (src_id > 0 and cur is root) else 0
-            if isinstance(cur, dict):
-                d_copy = {
-                    k: (local_map[id(v)] if isinstance(v, (dict, list)) else v)
-                    for k, v in cur.items()
-                }
-                local_map[cid] = _CowDict(d_copy, src_id=tag_id, shared=True)
-            else:
-                l_copy = [
-                    (local_map[id(v)] if isinstance(v, (dict, list)) else v)
-                    for v in cur
-                ]
-                local_map[cid] = _CowList(l_copy, src_id=tag_id, shared=True)
-
-    return local_map[id(root)]
-
-
-@dataclass(slots=True)
-class ContainerFrame:
-    """Explicit stack frame avoiding Python call-stack recursion."""
-
-    kind: int
-    container: Any
-    state: int
-    frame_id: int = 0
-    is_tuple: bool = False
-    pending_key: str | None = None
-    pending_key_quoted: bool = False
-    attached_key: str | None = None
-    snap_mirror: Any = None
-    snap_synced: int = 0
-    dirty_keys: list[str] | None = None
-    snap_temp_keys: list[tuple[str, bool, Any]] | None = None
-
-
-def _clone_json_iterative(root: Any) -> Any:
-    """Iterative deep-cloner to plain dict/list for deeply nested structures (>= 180 levels)."""
-    if isinstance(root, dict):
-        out: Any = {}
-        work: list[tuple[Any, Any]] = [(root, out)]
-    elif isinstance(root, list):
-        out = []
-        work = [(root, out)]
-    else:
-        return root
-
-    while work:
-        src, dst = work.pop()
-        if isinstance(src, dict):
-            for k, v in src.items():
-                if isinstance(v, dict):
-                    child: Any = {}
-                    dst[k] = child
-                    work.append((v, child))
-                elif isinstance(v, list):
-                    child = []
-                    dst[k] = child
-                    work.append((v, child))
-                else:
-                    dst[k] = v
-        else:
-            for v in src:
-                if isinstance(v, dict):
-                    child = {}
-                    dst.append(child)
-                    work.append((v, child))
-                elif isinstance(v, list):
-                    child = []
-                    dst.append(child)
-                    work.append((v, child))
-                else:
-                    dst.append(v)
-    return out
-
-
-def _clone_json(val: Any, depth: int = 0) -> Any:
-    """Fast structural copy converting dicts/lists (including CoW views) to plain dict/list."""
-    if isinstance(val, dict):
-        if depth >= 180:
-            return _clone_json_iterative(val)
-        nd = depth + 1
-        return {
-            k: (_clone_json(v, nd) if isinstance(v, (dict, list)) else v)
-            for k, v in val.items()
-        }
-    if isinstance(val, list):
-        if depth >= 180:
-            return _clone_json_iterative(val)
-        nd = depth + 1
-        return [
-            (_clone_json(x, nd) if isinstance(x, (dict, list)) else x)
-            for x in val
-        ]
-    return val
-
-
-_MAX_BIGINT_DIGITS = 32_768
-
-
-def _parse_huge_int(digits: str, *, neg: bool = False) -> int | str:
-    """Parse 4301..32768-digit ints in base-10^1000 chunks; cap >32768 as str (CVE-2020-10735)."""
-    if len(digits) > _MAX_BIGINT_DIGITS:
-        return ("-" + digits) if neg else digits
-    acc = 0
-    n = len(digits)
-    step = 1000
-    for i in range(0, n, step):
-        chunk = digits[i : i + step]
-        acc = acc * (10 ** len(chunk)) + int(chunk)
-    return -acc if neg else acc
-
-
-def _format_huge_int(val: int) -> str:
-    """Serialize >4300-digit ints in base-10^1000 chunks without mutating sys limits."""
-    if val == 0:
-        return "0"
-    neg = val < 0
-    n = -val if neg else val
-    base = 10**1000
-    parts: list[str] = []
-    while n >= base:
-        n, rem = divmod(n, base)
-        parts.append(f"{rem:01000d}")
-    parts.append(str(n))
-    if neg:
-        parts.append("-")
-    parts.reverse()
-    return "".join(parts)
-
-
-def _is_short_int_head(buf: str, start: int, end: int) -> bool:
-    """Return True if buf[start:end] is [+-]?[1-9]\\d{0,2} (thousands group head)."""
-    i = start
-    if i < end and buf[i] in ("+", "-"):
-        i += 1
-    dlen = end - i
-    if not (1 <= dlen <= 3):
-        return False
-    seg = buf[i:end]
-    return seg[0] != "0" and seg.isascii() and seg.isdigit()
-
-
-def _is_eof_tail(buf: str, idx: int, eof: bool) -> bool:
-    """Return True when eof=True and only whitespace/comments remain at buf[idx:]."""
-    if not eof:
-        return False
-    if idx >= len(buf):
-        return True
-    after, _, _ = _skip_ws_and_comments(buf, idx, True)
-    return after >= len(buf)
-
-
-def _should_pause_eof_kw_prefix(buf: str, idx: int, eof: bool) -> bool:
-    """Hold EOF-prefix keyword candidate during streaming while only ws/comments follow."""
-    if eof:
-        return False
-    after, _, wait_r = _skip_ws_and_comments(buf, idx, False)
-    return bool(wait_r) or after >= len(buf)
-
-
-def _parse_number_token(tok: str) -> int | float | str | object:
-    """Parse an LLM-formatted number token. Returns _SENTINEL if not a number."""
-    if not tok:
-        return _SENTINEL
-    c0 = tok[0]
-    if c0 not in "0123456789+-.":
-        return _SENTINEL
-    if "0" <= c0 <= "9" and tok.isascii() and tok.isdigit():
-        if len(tok) > 4000:
-            return _parse_huge_int(tok)
-        return int(tok)
-
-    s = tok.replace("_", "") if "_" in tok else tok
-    if not s:
-        return _SENTINEL
-
-    sign = ""
-    body = s
-    if s[0] in ("+", "-"):
-        sign = "-" if s[0] == "-" else ""
-        body = s[1:]
-        if not body:
-            return _SENTINEL
-
-    if body[0] == ".":
-        body = "0" + body
-
-    if not body[0].isdigit():
-        return _SENTINEL
-
-    e_pos = body.find("e")
-    if e_pos == -1:
-        e_pos = body.find("E")
-    if e_pos != -1:
-        exp_part = body[e_pos + 1 :]
-        if not exp_part or exp_part in ("+", "-"):
-            body = body[:e_pos]
-            e_pos = -1
-
-    is_float = "." in body or e_pos != -1
-    normalized = sign + body
-
-    try:
-        if is_float:
-            fval = float(normalized)
-            if math.isnan(fval) or math.isinf(fval):
-                return None
-            return fval
-        if len(body) > 4000 and body.isascii() and body.isdigit():
-            return _parse_huge_int(body, neg=(sign == "-"))
-        return int(normalized)
-    except ValueError:
-        return _SENTINEL
-
-
-def _resolve_bareword(
-    tok: str,
-    *,
-    emit_bareword: bool,
-    at_true_eof: bool = False,
-) -> tuple[Any, bool]:
-    """Resolve a bareword token. Returns (value, is_typed_literal_or_number)."""
-    if tok in _EXACT_KEYWORDS:
-        return _EXACT_KEYWORDS[tok], True
-
-    num = _parse_number_token(tok)
-    if num is not _SENTINEL:
-        return num, True
-
-    if at_true_eof and tok in _EOF_KEYWORD_PREFIXES:
-        return _EOF_KEYWORD_PREFIXES[tok], True
-
-    if emit_bareword:
-        if tok in ("-", "+", "."):
-            return _SENTINEL, False
-        return tok, False
-
-    return _SENTINEL, False
-
-
-def _resolve_root_bareword(tok: str, *, at_true_eof: bool) -> Any:
-    """Resolve a root-level bareword; prose words return _SENTINEL."""
-    if tok in _EXACT_KEYWORDS:
-        return _EXACT_KEYWORDS[tok]
-    num = _parse_number_token(tok)
-    if num is not _SENTINEL:
-        return num
-    if at_true_eof and tok in _EOF_KEYWORD_PREFIXES:
-        return _EOF_KEYWORD_PREFIXES[tok]
-    return _SENTINEL
-
-
-def _is_value_starter(buf: str, idx: int) -> bool:
-    """Return True if buf[idx] can start a JSON value, tuple, or bareword."""
-    ch = buf[idx]
-    if ch in ('"', "'", "{", "[", "(", "-", "+", "."):
-        return True
-    return ch.isalnum() or ch in ("_", "$")
-
-
-def _is_root_primitive_starter(buf: str, idx: int) -> bool:
-    """Return True if buf[idx] can start a valid JSON primitive at root (not prose)."""
-    ch = buf[idx]
-    if ch in ('"', "'", "-", "+", ".") or ch.isdigit():
-        return True
-    return ch in ("t", "T", "f", "F", "n", "N", "u", "I")
-
-
-def _scan_value_token(
-    buf: str,
-    pos: int,
-    *,
-    allow_multiword: bool,
-    eof: bool,
-) -> tuple[str | None, int, bool]:
-    """Chunk-invariant scanner for numbers, keywords, unquoted URLs, and multi-word values.
-
-    Returns (token_str, new_pos, pure_bareword_pause).
-    """
-    n = len(buf)
-    m1 = BAREWORD_RE.match(buf, pos)
-    if m1 is None:
-        return "", pos, False
-
-    end1 = m1.end()
-    if end1 >= n:
-        if not eof:
-            return None, pos, True
-        return buf[pos:end1], end1, False
-
-    # Support slash-separated barewords (e.g. N/A, 1/2) without swallowing // or /* comments.
-    while end1 < n and buf[end1] == "/":
-        if end1 + 1 >= n:
-            if not eof:
-                return None, pos, False
-            break
-        nxt_slash = buf[end1 + 1]
-        if nxt_slash in ("/", "*"):
-            break
-        m_seg = BAREWORD_RE.match(buf, end1 + 1)
-        if m_seg is None:
-            break
-        if m_seg.end() >= n and not eof:
-            return None, pos, False
-        end1 = m_seg.end()
-
-    if end1 >= n:
-        return buf[pos:end1], end1, False
-
-    # In object values, recover unquoted thousands-separated numbers (e.g. 1,234 or 1,234.50).
-    if allow_multiword and end1 < n and buf[end1] == "," and _is_short_int_head(buf, pos, end1):
-        if end1 + 1 >= n and not eof:
-            return None, pos, False
-        scan_p = end1
-        groups = 0
-        while scan_p < n and buf[scan_p] == ",":
-            g_start = scan_p + 1
-            g_end = g_start + 3
-            if g_end > n:
-                tail_digits = buf[g_start:n]
-                if not eof and (
-                    not tail_digits or (tail_digits.isascii() and tail_digits.isdigit())
-                ):
-                    return None, pos, False
-                break
-            seg3 = buf[g_start:g_end]
-            if not (seg3.isascii() and seg3.isdigit()):
-                break
-            if g_end < n and buf[g_end].isdigit():
-                groups = 0
-                break
-            if g_end == n and not eof:
-                return None, pos, False
-            groups += 1
-            scan_p = g_end
-        if groups > 0:
-            if scan_p < n and buf[scan_p] == ".":
-                m_frac = BAREWORD_RE.match(buf, scan_p)
-                if m_frac is not None:
-                    if m_frac.end() >= n and not eof:
-                        return None, pos, False
-                    scan_p = m_frac.end()
-            after_n, _, wr_n = _skip_ws_and_comments(buf, scan_p, eof)
-            if wr_n or (after_n >= n and not eof):
-                return None, pos, False
-            if after_n >= n or buf[after_n] != ":":
-                return buf[pos:scan_p].replace(",", ""), scan_p, False
-
-    # Check URI scheme continuation: e.g. https://example.com/a?x=1
-    if buf[end1] == ":":
-        rem_after_colon = n - (end1 + 1)
-        if rem_after_colon == 0:
-            if not eof:
-                return None, pos, False
-        elif rem_after_colon == 1:
-            if buf[end1 + 1] == "/" and not eof:
-                return None, pos, False
-        elif buf[end1 + 1 : end1 + 3] == "//":
-            m_url = URL_TAIL_RE.match(buf, end1 + 3)
-            url_end = m_url.end() if m_url is not None else (end1 + 3)
-            if url_end >= n and not eof:
-                return None, pos, False
-            return buf[pos:url_end], url_end, False
-
-    if buf[end1] not in (" ", "\t"):
-        return buf[pos:end1], end1, False
-
-    w1 = buf[pos:end1]
-    if not allow_multiword or (end1 - pos) >= 256:
-        return w1, end1, False
-
-    if w1 in _EXACT_KEYWORDS or _parse_number_token(w1) is not _SENTINEL:
-        return w1, end1, False
-
-    # Multi-word unquoted object value (e.g. {note: version 1.2.3, ok: true}) vs
-    # missing-comma next key (e.g. {a: foo b: bar}).
-    cur_end = end1
-    while (cur_end - pos) < 256:
-        ws_end = _skip_horiz_ws(buf, cur_end)
-        if ws_end == cur_end:
-            break
-        if ws_end >= n:
-            if not eof:
-                return None, pos, False
-            break
-        if buf[ws_end] == "/":
-            if ws_end + 1 >= n and not eof:
-                return None, pos, False
-            break
-
-        mk = UNQUOTED_KEY_RE.match(buf, ws_end)
-        if mk is not None:
-            if mk.end() >= n and not eof:
-                return None, pos, False
-            after, _, wait_r = _skip_ws_and_comments(buf, mk.end(), eof)
-            if wait_r:
-                return None, pos, False
-            if after >= n and not eof:
-                return None, pos, False
-            if after < n and buf[after] == ":":
-                # Check embedded URI scheme like {msg: visit https://x.com, ok: true}
-                if after == mk.end():
-                    rem_c = n - (after + 1)
-                    if rem_c == 0 and not eof:
-                        return None, pos, False
-                    if rem_c == 1 and buf[after + 1] == "/" and not eof:
-                        return None, pos, False
-                    if buf[after + 1 : after + 3] == "//":
-                        m_u2 = URL_TAIL_RE.match(buf, after + 3)
-                        u2_end = m_u2.end() if m_u2 is not None else (after + 3)
-                        if u2_end >= n and not eof:
-                            return None, pos, False
-                        cur_end = u2_end
-                        continue
-                # mk is the next object key (missing comma) -> stop before ws_end
-                break
-
-        mw = MULTIWORD_WORD_RE.match(buf, ws_end)
-        if mw is None:
-            break
-        if mw.end() >= n and not eof:
-            return None, pos, False
-        cur_end = mw.end()
-
-    return buf[pos:cur_end], cur_end, False
 
 
 class IncrementalParser:
@@ -919,6 +110,7 @@ class IncrementalParser:
         "_pending_bw_len",
         "_phase",
         "_pos",
+        "_repair_flags",
         "_retired_containers",
         "_root",
         "_root_epoch",
@@ -943,6 +135,7 @@ class IncrementalParser:
         self._pos = 0
         self._phase = _PHASE_PRE_ROOT
         self._comment_mode = _COMMENT_NONE
+        self._repair_flags = 0
         self._think_close_tag = ""
         self._think_return_phase = _PHASE_PRE_ROOT
 
@@ -979,6 +172,7 @@ class IncrementalParser:
         self._pos = 0
         self._phase = _PHASE_PRE_ROOT
         self._comment_mode = _COMMENT_NONE
+        self._repair_flags = 0
         self._think_close_tag = ""
         self._think_return_phase = _PHASE_PRE_ROOT
         self._saw_leading_prose = False
@@ -1004,6 +198,12 @@ class IncrementalParser:
         self._bw_num_ok = False
         self._pending_bw.clear()
         self._pending_bw_len = 0
+        self._repair_flags = 0
+
+    @property
+    def repair_flags(self) -> int:
+        """Bitmask of syntax repair flags recorded during parsing."""
+        return self._repair_flags
 
     def _compact_buffer(self) -> None:
         if self._pos > 0:
@@ -1148,6 +348,8 @@ class IncrementalParser:
 
     def _finalize_eof(self) -> None:
         """Flush any in-flight tokens and close open containers at EOF."""
+        if self._active_string is not None or self._stack:
+            self._repair_flags |= _RF_TRUNCATED_EOF
         self._comment_mode = _COMMENT_NONE
         if self._active_string is not None:
             text = self._active_string.current_text()
@@ -1389,6 +591,8 @@ class IncrementalParser:
         return True, self._root
 
     def _begin_container(self, ch: str, *, speculative: bool) -> None:
+        if self._saw_leading_prose:
+            self._repair_flags |= _RF_SKIPPED_PROSE
         fid = self._next_frame_id
         self._next_frame_id = fid + 1
         self._root_epoch += 1
@@ -1493,12 +697,14 @@ class IncrementalParser:
             self._think_close_tag = "</think>"
             self._think_return_phase = self._phase
             self._phase = _PHASE_SKIP_THINK
+            self._repair_flags |= _RF_SKIPPED_THINK
             return True, True
         if rem_low.startswith("<thinking>"):
             self._pos += 10
             self._think_close_tag = "</thinking>"
             self._think_return_phase = self._phase
             self._phase = _PHASE_SKIP_THINK
+            self._repair_flags |= _RF_SKIPPED_THINK
             return True, True
         if not eof and (
             "<think>".startswith(rem_low) or "<thinking>".startswith(rem_low)
@@ -1560,6 +766,9 @@ class IncrementalParser:
         if (not self._saved_candidate_strong or is_explicit_json_tag) and (
             ch == "{" or (ch == "[" and self._root_hint != "object")
         ):
+            if self._saw_leading_prose:
+                self._repair_flags |= _RF_SKIPPED_PROSE
+            self._repair_flags |= _RF_STRIPPED_FENCE
             self._in_fence = True
             self._saw_leading_prose = False
             self._saved_primitive = _SENTINEL
@@ -1570,6 +779,9 @@ class IncrementalParser:
             return True, True
 
         if tag in ("json", "jsonc", "json5", "jsonl") and _is_root_primitive_starter(buf, after):
+            if self._saw_leading_prose:
+                self._repair_flags |= _RF_SKIPPED_PROSE
+            self._repair_flags |= _RF_STRIPPED_FENCE
             self._in_fence = True
             self._saw_leading_prose = False
             self._saved_primitive = _SENTINEL
@@ -1604,12 +816,14 @@ class IncrementalParser:
                 if nxt_ch == "/":
                     self._pos += 2
                     self._comment_mode = _COMMENT_LINE
+                    self._repair_flags |= _RF_STRIPPED_COMMENT
                     if not self._drain_comment(eof):
                         return False
                     continue
                 if nxt_ch == "*":
                     self._pos += 2
                     self._comment_mode = _COMMENT_BLOCK
+                    self._repair_flags |= _RF_STRIPPED_COMMENT
                     if not self._drain_comment(eof):
                         return False
                     continue
@@ -1636,6 +850,8 @@ class IncrementalParser:
                 and _is_root_primitive_starter(buf, self._pos)
             ):
                 if ch in ('"', "'"):
+                    if ch == "'":
+                        self._repair_flags |= _RF_FIXED_SINGLE_QUOTES
                     self._active_string = StringScannerState(ch, CTX_ROOT_PRIMITIVE)
                     self._pos += 1
                     self._parsing_root_primitive = True
@@ -1677,12 +893,14 @@ class IncrementalParser:
                 if nxt_ch == "/":
                     self._pos += 2
                     self._comment_mode = _COMMENT_LINE
+                    self._repair_flags |= _RF_STRIPPED_COMMENT
                     if not self._drain_comment(eof):
                         return False
                     continue
                 if nxt_ch == "*":
                     self._pos += 2
                     self._comment_mode = _COMMENT_BLOCK
+                    self._repair_flags |= _RF_STRIPPED_COMMENT
                     if not self._drain_comment(eof):
                         return False
                     continue
@@ -1732,12 +950,14 @@ class IncrementalParser:
                 if nxt_ch == "/":
                     self._pos += 2
                     self._comment_mode = _COMMENT_LINE
+                    self._repair_flags |= _RF_STRIPPED_COMMENT
                     if not self._drain_comment(eof):
                         return False
                     continue
                 if nxt_ch == "*":
                     self._pos += 2
                     self._comment_mode = _COMMENT_BLOCK
+                    self._repair_flags |= _RF_STRIPPED_COMMENT
                     if not self._drain_comment(eof):
                         return False
                     continue
@@ -1903,6 +1123,7 @@ class IncrementalParser:
             self._finish_frame_close()
             return True
 
+        self._repair_flags |= _RF_FIXED_MISMATCHED_CLOSER
         # O(1) ancestor existence check before touching self._stack.
         if closer == ")":
             has_ancestor = self._tuple_depth > 0
@@ -2044,6 +1265,7 @@ class IncrementalParser:
                 if nxt_ch == "/":
                     self._pos = pos + 2
                     self._comment_mode = _COMMENT_LINE
+                    self._repair_flags |= _RF_STRIPPED_COMMENT
                     if not self._drain_comment(eof):
                         return False
                     pos = self._pos
@@ -2051,6 +1273,7 @@ class IncrementalParser:
                 if nxt_ch == "*":
                     self._pos = pos + 2
                     self._comment_mode = _COMMENT_BLOCK
+                    self._repair_flags |= _RF_STRIPPED_COMMENT
                     if not self._drain_comment(eof):
                         return False
                     pos = self._pos
@@ -2059,6 +1282,8 @@ class IncrementalParser:
             # 3. Root-level primitive candidate
             if self._parsing_root_primitive:
                 if ch in ('"', "'"):
+                    if ch == "'":
+                        self._repair_flags |= _RF_FIXED_SINGLE_QUOTES
                     self._active_string = StringScannerState(ch, CTX_ROOT_PRIMITIVE)
                     pos += 1
                     continue
@@ -2070,13 +1295,19 @@ class IncrementalParser:
                         self._bw_num_ok = False
                         return False
                     at_eof = eof and m_bw.end() >= n
-                    val = _resolve_root_bareword(m_bw.group(0), at_true_eof=at_eof)
+                    tok_r = m_bw.group(0)
+                    val = _resolve_root_bareword(tok_r, at_true_eof=at_eof)
                     if val is _SENTINEL:
                         self._parsing_root_primitive = False
                         self._saw_leading_prose = True
                         self._pos = m_bw.end()
                         self._phase = _PHASE_PRE_ROOT
                         return True
+                    if tok_r in _EXACT_KEYWORDS:
+                        if tok_r not in ("true", "false", "null"):
+                            self._repair_flags |= _RF_FIXED_PYTHON_LITERAL
+                    elif at_eof and tok_r in _EOF_KEYWORD_PREFIXES:
+                        self._repair_flags |= _RF_TRUNCATED_EOF
                     self._parsing_root_primitive = False
                     self._pos = m_bw.end()
                     self._saved_primitive = val
@@ -2101,6 +1332,8 @@ class IncrementalParser:
                     top.pending_key = None
                     top.pending_key_quoted = False
                 if top.kind == _KIND_OBJECT:
+                    if state == _OBJ_EXPECT_KEY_OR_END and top.container:
+                        self._repair_flags |= _RF_FIXED_TRAILING_COMMA
                     pos += 1
                     stack.pop()
                     self._obj_depth -= 1
@@ -2129,6 +1362,8 @@ class IncrementalParser:
                     top.pending_key = None
                     top.pending_key_quoted = False
                 if top.kind == _KIND_ARRAY and (ch == "]" or top.is_tuple):
+                    if state == _ARR_EXPECT_VALUE_OR_END and top.container:
+                        self._repair_flags |= _RF_FIXED_TRAILING_COMMA
                     pos += 1
                     stack.pop()
                     self._arr_depth -= 1
@@ -2157,6 +1392,7 @@ class IncrementalParser:
             # 5. State-specific dispatch
             if state == _OBJ_EXPECT_KEY_OR_END:
                 if ch == ",":
+                    self._repair_flags |= _RF_FIXED_TRAILING_COMMA
                     pos += 1
                     continue
                 if ch == '"':
@@ -2188,6 +1424,7 @@ class IncrementalParser:
                     pos = start
                     continue
                 if ch == "'":
+                    self._repair_flags |= _RF_FIXED_SINGLE_QUOTES
                     self._active_string = StringScannerState("'", CTX_OBJECT_KEY)
                     pos += 1
                     continue
@@ -2198,6 +1435,7 @@ class IncrementalParser:
                         self._waiting_bw = True
                         self._bw_num_ok = False
                         return False
+                    self._repair_flags |= _RF_FIXED_UNQUOTED_KEY
                     top.pending_key = m_key.group(0)
                     top.pending_key_quoted = False
                     top.state = _OBJ_EXPECT_COLON
@@ -2288,6 +1526,7 @@ class IncrementalParser:
                     pos = start
                     continue
                 if ch == "'":
+                    self._repair_flags |= _RF_FIXED_SINGLE_QUOTES
                     self._active_string = StringScannerState("'", CTX_OBJECT_VALUE)
                     pos += 1
                     continue
@@ -2305,6 +1544,8 @@ class IncrementalParser:
                     ):
                         tok_f = buf[pos:end_fast]
                         if tok_f in _EXACT_KEYWORDS:
+                            if tok_f not in ("true", "false", "null"):
+                                self._repair_flags |= _RF_FIXED_PYTHON_LITERAL
                             val_f: Any = _EXACT_KEYWORDS[tok_f]
                             typed_f = True
                         elif "0" <= tok_f[0] <= "9" and tok_f.isascii() and tok_f.isdigit():
@@ -2321,6 +1562,8 @@ class IncrementalParser:
                                     self._pos = pos
                                     return False
                                 at_eof_fast = _is_eof_tail(buf, end_fast, eof)
+                                if at_eof_fast:
+                                    self._repair_flags |= _RF_TRUNCATED_EOF
                             val_f, typed_f = _resolve_bareword(
                                 tok_f,
                                 emit_bareword=True,
@@ -2375,11 +1618,24 @@ class IncrementalParser:
                     ):
                         self._pos = pos
                         return False
+                    at_true_eof_v = _is_eof_tail(buf, new_pos, eof)
+                    if tok in _EXACT_KEYWORDS:
+                        if tok not in ("true", "false", "null"):
+                            self._repair_flags |= _RF_FIXED_PYTHON_LITERAL
+                    elif at_true_eof_v and tok in _EOF_KEYWORD_PREFIXES:
+                        self._repair_flags |= _RF_TRUNCATED_EOF
                     val, is_typed = _resolve_bareword(
                         tok,
                         emit_bareword=True,
-                        at_true_eof=_is_eof_tail(buf, new_pos, eof),
+                        at_true_eof=at_true_eof_v,
                     )
+                    if (
+                        eof
+                        and new_pos >= n
+                        and isinstance(val, (int, float))
+                        and not isinstance(val, bool)
+                    ):
+                        self._repair_flags |= _RF_TRUNCATED_NUMBER
                     pos = new_pos
                     if val is not _SENTINEL:
                         pk = top.pending_key
@@ -2423,6 +1679,7 @@ class IncrementalParser:
 
             if state == _ARR_EXPECT_VALUE_OR_END:
                 if ch == ",":
+                    self._repair_flags |= _RF_FIXED_TRAILING_COMMA
                     pos += 1
                     continue
                 if ch in ("{", "[", "("):
@@ -2457,6 +1714,7 @@ class IncrementalParser:
                     pos = start
                     continue
                 if ch == "'":
+                    self._repair_flags |= _RF_FIXED_SINGLE_QUOTES
                     self._active_string = StringScannerState("'", CTX_ARRAY_ELEMENT)
                     pos += 1
                     continue
@@ -2482,11 +1740,24 @@ class IncrementalParser:
                     ):
                         self._pos = pos
                         return False
+                    at_true_eof_a = _is_eof_tail(buf, new_pos, eof)
+                    if tok in _EXACT_KEYWORDS:
+                        if tok not in ("true", "false", "null"):
+                            self._repair_flags |= _RF_FIXED_PYTHON_LITERAL
+                    elif at_true_eof_a and tok in _EOF_KEYWORD_PREFIXES:
+                        self._repair_flags |= _RF_TRUNCATED_EOF
                     val, _ = _resolve_bareword(
                         tok,
                         emit_bareword=True,
-                        at_true_eof=_is_eof_tail(buf, new_pos, eof),
+                        at_true_eof=at_true_eof_a,
                     )
+                    if (
+                        eof
+                        and new_pos >= n
+                        and isinstance(val, (int, float))
+                        and not isinstance(val, bool)
+                    ):
+                        self._repair_flags |= _RF_TRUNCATED_NUMBER
                     pos = new_pos
                     if val is not _SENTINEL:
                         top.container.append(val)
@@ -2533,137 +1804,19 @@ def parse_raw(
     return parser.result(strict=strict)
 
 
-class StreamRepairer:
-    """Incremental, schema-aware streaming JSON repairer."""
+def parse_raw_with_flags(
+    raw: str,
+    *,
+    root_hint: str | None = None,
+    strict: bool = False,
+) -> tuple[bool, Any, int]:
+    """Single-pass parse returning (found_json, value, repair_flags_bitmask)."""
+    if not isinstance(raw, str):
+        raise TypeError(f"Expected str for raw input, got {type(raw).__name__}")
+    parser = IncrementalParser(root_hint=root_hint)
+    parser.advance(raw, eof=True)
+    found, value = parser.result(strict=strict)
+    return found, value, parser.repair_flags
 
-    __slots__ = (
-        "_coerce_types",
-        "_compiled_schema",
-        "_factory_memo",
-        "_fill_defaults",
-        "_heal_memo",
-        "_last_epoch",
-        "_normalize_keys",
-        "_parser",
-        "_raw_chunks",
-        "_return_instance",
-        "_schema",
-        "_strict",
-        "_strip_extra_fields",
-    )
 
-    def __init__(
-        self,
-        schema: Any | None = None,
-        *,
-        coerce_types: bool = True,
-        fill_defaults: bool = False,
-        strip_extra_fields: bool = False,
-        normalize_keys: bool = True,
-        return_instance: bool = False,
-        strict: bool = False,
-    ) -> None:
-        self._schema = schema
-        self._coerce_types = coerce_types
-        self._fill_defaults = fill_defaults
-        self._strip_extra_fields = strip_extra_fields
-        self._normalize_keys = normalize_keys
-        self._return_instance = return_instance
-        self._strict = strict
-
-        self._compiled_schema: Any | None = None
-        root_hint: str | None = None
-        if schema is not None:
-            from .schema import compile_schema
-
-            self._compiled_schema = compile_schema(schema)
-            if self._compiled_schema.kind in ("object", "array"):
-                root_hint = self._compiled_schema.kind
-
-        self._parser = IncrementalParser(root_hint=root_hint)
-        self._raw_chunks: list[str] = []
-        self._heal_memo: dict[tuple[int, int], Any] = {}
-        self._factory_memo: dict[int, Any] = {}
-        self._last_epoch = -1
-
-    @property
-    def buffer(self) -> str:
-        """Returns the raw accumulated stream text received so far."""
-        if len(self._raw_chunks) > 1:
-            joined = "".join(self._raw_chunks)
-            self._raw_chunks = [joined]
-            return joined
-        return self._raw_chunks[0] if self._raw_chunks else ""
-
-    def feed(self, chunk: str) -> Any | None:
-        """Ingest next chunk and return an isolated Python snapshot or None."""
-        if not isinstance(chunk, str):
-            raise TypeError(f"Expected str for chunk, got {type(chunk).__name__}")
-        if chunk:
-            self._raw_chunks.append(chunk)
-            self._parser.advance(chunk, eof=False)
-        snap = self._parser.snapshot()
-        if snap is None:
-            return None
-        if self._compiled_schema is not None:
-            from .coercer import heal_value
-
-            if self._parser._root_epoch != self._last_epoch:
-                self._heal_memo.clear()
-                self._factory_memo.clear()
-                self._last_epoch = self._parser._root_epoch
-
-            healed = heal_value(
-                snap,
-                self._compiled_schema,
-                coerce_types=self._coerce_types,
-                fill_defaults=self._fill_defaults,
-                strip_extra_fields=self._strip_extra_fields,
-                normalize_keys=self._normalize_keys,
-                return_instance=False,
-                memo=self._heal_memo,
-                factory_memo=self._factory_memo,
-                wrap_shared=_wrap_shared_healed,
-            )
-            ht = type(healed)
-            if ht is _CowDict and healed._shared:
-                return _CowDict(healed, src_id=healed._src_id, shared=False)
-            if ht is _CowList and healed._shared:
-                return _CowList(healed, src_id=healed._src_id, shared=False)
-            if ht is dict:
-                return _CowDict(healed, shared=False)
-            if ht is list:
-                return _CowList(healed, shared=False)
-            return healed
-        return snap
-
-    def finalize(self, *, fill_defaults: bool = True) -> Any:
-        """Finalize stream, apply schema healing and return_instance, and return result."""
-        self._parser.advance("", eof=True)
-        found, value = self._parser.result(strict=self._strict)
-        if self._compiled_schema is not None:
-            from .coercer import heal_value, synthesize_default
-
-            if not found:
-                value = synthesize_default(self._compiled_schema) if fill_defaults else {}
-            else:
-                value = _clone_json(value)
-            return heal_value(
-                value,
-                self._compiled_schema,
-                coerce_types=self._coerce_types,
-                fill_defaults=fill_defaults,
-                strip_extra_fields=self._strip_extra_fields,
-                normalize_keys=self._normalize_keys,
-                return_instance=self._return_instance,
-                strict=self._strict,
-            )
-        return _clone_json(value)
-
-    def reset(self) -> None:
-        """Clear internal buffers and state so the instance can be reused."""
-        self._raw_chunks.clear()
-        self._heal_memo.clear()
-        self._factory_memo.clear()
-        self._last_epoch = -1
-        self._parser.reset()
+from .stream import StreamRepairer  # noqa: E402

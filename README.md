@@ -19,9 +19,9 @@
 ## Installation
 
 ```bash
-pip install "jsonhealer @ git+https://github.com/mcobbilo/jsonheal.git@v0.1.2"
+pip install "jsonhealer @ git+https://github.com/mcobbilo/jsonheal.git@v0.2.0"
 # or with uv:
-uv add "jsonhealer @ git+https://github.com/mcobbilo/jsonheal.git@v0.1.2"
+uv add "jsonhealer @ git+https://github.com/mcobbilo/jsonheal.git@v0.2.0"
 ```
 
 The distribution package is named `jsonhealer`; the Python import package is `jsonheal` (`from jsonheal import repair, StreamRepairer`). Pre-built wheels and source tarballs are also attached to [GitHub Releases](https://github.com/mcobbilo/jsonheal/releases).
@@ -54,6 +54,23 @@ rfc_json = repair_to_json(raw, indent=2)
 ```
 
 Pass `strict=True` to raise `RepairError` if the input contains no recoverable JSON value, or (when `schema` is given) if required fields without explicit defaults are missing or a field value cannot be coerced to the target schema type. Pass `fill_defaults=False` with `return_instance=True` to raise `RepairError` instead of synthesizing zero-values for missing required fields.
+
+### Repair Diagnostics (`repair_with_report`)
+
+Use `repair_with_report()` (or `StreamRepairer.finalize_with_report()`) to inspect every syntax and schema repair applied, including high-risk flags like `truncated_number` (e.g., `60` cut off to `6`) and `has_risky_repairs`:
+
+```python
+from jsonheal import repair_with_report
+
+result = repair_with_report('```json\n{"quantity": 6')
+result.value                      # {'quantity': 6}
+result.report.truncated           # True
+result.report.truncated_number    # True
+result.report.has_risky_repairs   # True
+result.report.action_kinds        # frozenset({'stripped_markdown_fence', 'truncated_eof', 'truncated_number'})
+```
+
+Plain `repair()` stays zero-overhead and allocates no diagnostic objects.
 
 ---
 
