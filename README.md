@@ -9,7 +9,7 @@
 ## Key Features
 
 - **Strictly Zero Runtime Dependencies:** `dependencies = []` in `pyproject.toml`. Supports JSON Schema `dict`s (including cycle-safe `#` and `#/$defs/...` `$ref` pointers, `"additionalProperties": false`, `anyOf`/`oneOf`/`allOf`), `TypedDict`, `@dataclass`, `NewType`, and Pydantic v2 models (`BaseModel`, `RootModel`, `ConfigDict(extra="forbid")`, `Field(alias=...)`, and recursive/discriminated unions via duck-typing without importing `pydantic`).
-- **Smart Prose & Fence Detection:** Avoids the classic *prose bracket trap* (`Sure! Per rule [1], here is the payload:\n```json\n{"action": "buy"}\n````), CommonMark fence info attributes (` ```json title="out.json" `), numbered-list preambles (`1. Here is the result: {"a": 1}`), and prose templates (`Format is {key: value}. Output: {"a": 1}`) identically in batch and 1-character streaming modes.
+- **Smart Prose & Fence Detection:** Avoids the classic *prose bracket trap* (`Sure! Per rule [1], here is the payload:\n```json\n{"action": "buy"}\n````), CommonMark fence info attributes (` ```json title="out.json" `), `<think>...</think>` / `<thinking>...</thinking>` reasoning blocks, numbered-list preambles (`1. Here is the result: {"a": 1}`), and prose templates (`Format is {key: value}. Output: {"a": 1}`) identically in batch and 1-character streaming modes.
 - **Amortized Linear-Time Streaming (`StreamRepairer`):** Feeds token chunks incrementally (including schema-enabled streaming via closed-subtree and open-spine prefix memoization), isolates arbitrarily many retained snapshots via Clone-on-Read Copy-on-Write (`_CowDict`/`_CowList`) wrappers (`pickle` and `copy.deepcopy` safe), handles split `\uXXXX` and surrogate pairs cleanly, suppresses phantom incomplete keys and flickering partial keywords during `feed()`, and guarantees `StreamRepairer.finalize() == repair(raw)`.
 - **Schema-Guided Healing:** Discriminator-aware tagged union resolution (`BuyOrder | SellOrder`), recursive `Optional[Self]` healing and hydration, deterministic key ordering across `PYTHONHASHSEED`s, `camelCase` / `kebab-case` / `snake_case` normalization, currency/percent/locale number cleaning (`"$1,250.50"` → `1250.5`, `"€1.234,56"` → `1234.56`), scalar-to-list wrapping, double-encoded JSON unwrapping, `Literal`/`Enum` casing repair, `Enum`/`set`/`NaN` default sanitization, extra-field pruning, and iterative deep-tree safety (1,500+ recursive levels without `RecursionError`).
 - **PEP 561 Typed:** Ships `py.typed` and passes `mypy --strict` and `ruff check` with zero warnings.
@@ -19,9 +19,9 @@
 ## Installation
 
 ```bash
-pip install jsonheal
+pip install "jsonheal @ git+https://github.com/mcobbilo/jsonheal.git@v0.1.0"
 # or with uv:
-uv add jsonheal
+uv add "jsonheal @ git+https://github.com/mcobbilo/jsonheal.git@v0.1.0"
 ```
 
 ---
