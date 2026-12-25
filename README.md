@@ -19,16 +19,12 @@
 ## Installation
 
 ```bash
-# From PyPI (distribution name: jsonhealer; import name: jsonheal)
-pip install jsonhealer
-# or with uv:
-uv add jsonhealer
-
-# Or install directly from GitHub release tag:
 pip install "jsonhealer @ git+https://github.com/mcobbilo/jsonheal.git@v0.1.1"
+# or with uv:
+uv add "jsonhealer @ git+https://github.com/mcobbilo/jsonheal.git@v0.1.1"
 ```
 
-The PyPI distribution is named `jsonhealer`; the Python import package remains `jsonheal` (`from jsonheal import repair, StreamRepairer`).
+The distribution package is named `jsonhealer`; the Python import package is `jsonheal` (`from jsonheal import repair, StreamRepairer`). Pre-built wheels and source tarballs are also attached to [GitHub Releases](https://github.com/mcobbilo/jsonheal/releases).
 
 ---
 
