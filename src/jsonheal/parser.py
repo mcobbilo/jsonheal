@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import math
+import re
 import sys
 from typing import Any
 
@@ -1790,6 +1793,61 @@ class IncrementalParser:
         )
 
 
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+
+
+def _reject_json_constant(_value: str) -> Any:
+    raise ValueError("non-RFC JSON constant")
+
+
+def _parse_finite_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError("non-finite JSON float")
+    return val
+
+
+_FAST_JSON_DECODER = json.JSONDecoder(
+    parse_constant=_reject_json_constant,
+    parse_float=_parse_finite_float,
+)
+
+
+def _try_fast_json_parse(raw: str, *, root_hint: str | None = None) -> Any:
+    """Fast-path valid RFC 8259 JSON objects/arrays via CPython's C JSONDecoder.
+
+    Returns _SENTINEL when the input is non-JSON, malformed, truncated, a root
+    primitive, conflicts with root_hint, contains lone surrogates, non-finite
+    floats/constants, or hits recursion/integer limits.
+    """
+    n = len(raw)
+    i = 0
+    while i < n and raw[i] in " \t\r\n":
+        i += 1
+    if i >= n:
+        return _SENTINEL
+    first = raw[i]
+    if first == "{":
+        expected_end = "}"
+    elif first == "[" and root_hint != "object":
+        expected_end = "]"
+    else:
+        return _SENTINEL
+    j = n - 1
+    while j > i and raw[j] in " \t\r\n":
+        j -= 1
+    if raw[j] != expected_end:
+        return _SENTINEL
+    if "\\ud" in raw or "\\uD" in raw:
+        return _SENTINEL
+    if not raw.isascii() and _SURROGATE_RE.search(raw) is not None:
+        return _SENTINEL
+    try:
+        return _FAST_JSON_DECODER.decode(raw)
+    except (json.JSONDecodeError, ValueError, RecursionError):
+        return _SENTINEL
+
+
 def parse_raw(
     raw: str,
     *,
@@ -1799,6 +1857,9 @@ def parse_raw(
     """Single-pass parse of a complete raw string."""
     if not isinstance(raw, str):
         raise TypeError(f"Expected str for raw input, got {type(raw).__name__}")
+    fast_val = _try_fast_json_parse(raw, root_hint=root_hint)
+    if fast_val is not _SENTINEL:
+        return True, fast_val
     parser = IncrementalParser(root_hint=root_hint)
     parser.advance(raw, eof=True)
     return parser.result(strict=strict)
@@ -1813,6 +1874,9 @@ def parse_raw_with_flags(
     """Single-pass parse returning (found_json, value, repair_flags_bitmask)."""
     if not isinstance(raw, str):
         raise TypeError(f"Expected str for raw input, got {type(raw).__name__}")
+    fast_val = _try_fast_json_parse(raw, root_hint=root_hint)
+    if fast_val is not _SENTINEL:
+        return True, fast_val, 0
     parser = IncrementalParser(root_hint=root_hint)
     parser.advance(raw, eof=True)
     found, value = parser.result(strict=strict)
