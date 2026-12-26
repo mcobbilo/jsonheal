@@ -51,9 +51,11 @@ def build_malformed_payload(target_bytes: int = 51_200) -> str:
     return "".join(chunks)
 
 
-def _time_streaming(payload: str, step: int) -> tuple[float, object]:
+def _time_streaming(
+    payload: str, step: int, *, emit_every: int = 1
+) -> tuple[float, object]:
     chunks = [payload[i : i + step] for i in range(0, len(payload), step)]
-    sr = StreamRepairer()
+    sr = StreamRepairer(emit_every=emit_every)
     t0 = time.perf_counter()
     for ch in chunks:
         sr.feed(ch)
@@ -103,6 +105,14 @@ def main() -> int:
     scaling_ratio = stream_tok_50k_ms / max(stream_tok_12k_ms, 0.001)
     assert streamed_4 == baseline, "4-char token streaming finalize() diverged from batch repair()!"
 
+    stream_tok_e8_ms, streamed_e8 = _time_streaming(payload, 4, emit_every=8)
+    per_tok_e8_us = (stream_tok_e8_ms * 1000.0) / num_chunks_4
+    assert streamed_e8 == baseline, "emit_every=8 finalize() diverged from batch repair()!"
+
+    stream_tok_e0_ms, streamed_e0 = _time_streaming(payload, 4, emit_every=0)
+    per_tok_e0_us = (stream_tok_e0_ms * 1000.0) / num_chunks_4
+    assert streamed_e0 == baseline, "emit_every=0 finalize() diverged from batch repair()!"
+
     py_ver = platform.python_version()
     mach = platform.machine()
     print(f"Environment: Python {py_ver} ({platform.python_implementation()}) on {mach}")
@@ -120,6 +130,11 @@ def main() -> int:
         f"Streaming ({num_chunks_4} x 4B tokens): "
         f"total={stream_tok_50k_ms:.2f} ms | {per_chunk_4_us:.2f} us/token | "
         f"4x-size scaling={scaling_ratio:.2f}x"
+    )
+    print(
+        f"Streaming coalesced ({num_chunks_4} x 4B tokens): "
+        f"emit_every=8 -> {stream_tok_e8_ms:.2f} ms ({per_tok_e8_us:.2f} us/token) | "
+        f"emit_every=0 -> {stream_tok_e0_ms:.2f} ms ({per_tok_e0_us:.2f} us/token)"
     )
 
     if median_ms >= max_median_ms:

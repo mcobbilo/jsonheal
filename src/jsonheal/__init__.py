@@ -11,7 +11,7 @@ from .parser import parse_raw, parse_raw_with_flags
 from .serializer import _dumps_iterative, _json_fallback_default, _sanitize_surrogates_tree
 from .stream import StreamRepairer
 
-__version__ = "0.2.2"
+__version__ = "0.2.3"
 __all__ = [
     "RepairAction",
     "RepairError",

@@ -19,9 +19,9 @@
 ## Installation
 
 ```bash
-pip install "jsonhealer @ git+https://github.com/mcobbilo/jsonheal.git@v0.2.2"
+pip install "jsonhealer @ git+https://github.com/mcobbilo/jsonheal.git@v0.2.3"
 # or with uv:
-uv add "jsonhealer @ git+https://github.com/mcobbilo/jsonheal.git@v0.2.2"
+uv add "jsonhealer @ git+https://github.com/mcobbilo/jsonheal.git@v0.2.3"
 ```
 
 The distribution package is named `jsonhealer`; the Python import package is `jsonheal` (`from jsonheal import repair, StreamRepairer`). Pre-built wheels and source tarballs are also attached to [GitHub Releases](https://github.com/mcobbilo/jsonheal/releases).
@@ -95,6 +95,11 @@ final = repairer.finalize()
 
 Returned snapshots isolate open and closed subtrees via Copy-on-Write wrappers so mutating a snapshot (even deeply nested closed subtrees) never corrupts internal parser state or subsequent snapshots.
 
+For high-throughput token streams where you do not need a new snapshot on every 1–4 character chunk, pass `emit_every`:
+
+- `emit_every=8` — emits the first non-`None` snapshot immediately once JSON starts, then emits every 8th subsequent non-empty chunk.
+- `emit_every=0` — suppresses snapshots during `feed()` (finalize-only mode); call `repairer.snapshot()` on demand (e.g., on a UI timer) or `repairer.finalize()` at EOF.
+
 ---
 
 ## Schema-Guided Healing
@@ -135,6 +140,8 @@ Measured on Apple Silicon (`arm64`, `benchmarks/bench_repair.py`) with a **51,34
 | Python 3.12 | **3.51 ms** | **7.6 ms** (`7.6 µs/chunk`) | **~31 ms** (`~2.4 µs/token`, `4.02x` / `4x` size) |
 | Python 3.13 | **4.06 ms** | **8.4 ms** (`8.3 µs/chunk`) | **~36 ms** (`~2.8 µs/token`, `4.18x` / `4x` size) |
 | Python 3.14 (`v0.2.2`) | **2.49 ms** | **6.42 ms** (`6.37 µs/chunk`) | **26.36 ms** (`2.05 µs/token`, `3.89x` / `4x` size) |
+
+With `emit_every` coalescing on the same 12,836 × 4 B token stream (`v0.2.3`, same-run baseline `32.97 ms` / `2.57 µs/token`), `emit_every=8` ran in **21.84 ms** (`1.70 µs/token`, **−33.8%**) and `emit_every=0` ran in **13.37 ms** (`1.04 µs/token`, **−59.4%**).
 
 Run locally with:
 

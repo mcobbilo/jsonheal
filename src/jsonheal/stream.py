@@ -13,10 +13,13 @@ class StreamRepairer:
     """Incremental, schema-aware streaming JSON repairer."""
 
     __slots__ = (
+        "_chunks_since_emit",
         "_coerce_types",
         "_compiled_schema",
+        "_emit_every",
         "_factory_memo",
         "_fill_defaults",
+        "_has_emitted",
         "_heal_memo",
         "_last_epoch",
         "_normalize_keys",
@@ -38,7 +41,10 @@ class StreamRepairer:
         normalize_keys: bool = True,
         return_instance: bool = False,
         strict: bool = False,
+        emit_every: int = 1,
     ) -> None:
+        if isinstance(emit_every, bool) or not isinstance(emit_every, int) or emit_every < 0:
+            raise ValueError("emit_every must be a non-negative integer (>= 0)")
         self._schema = schema
         self._coerce_types = coerce_types
         self._fill_defaults = fill_defaults
@@ -46,6 +52,9 @@ class StreamRepairer:
         self._normalize_keys = normalize_keys
         self._return_instance = return_instance
         self._strict = strict
+        self._emit_every = emit_every
+        self._chunks_since_emit = 0
+        self._has_emitted = False
 
         self._compiled_schema: Any | None = None
         root_hint: str | None = None
@@ -71,13 +80,8 @@ class StreamRepairer:
             return joined
         return self._raw_chunks[0] if self._raw_chunks else ""
 
-    def feed(self, chunk: str) -> Any | None:
-        """Ingest next chunk and return an isolated Python snapshot or None."""
-        if not isinstance(chunk, str):
-            raise TypeError(f"Expected str for chunk, got {type(chunk).__name__}")
-        if chunk:
-            self._raw_chunks.append(chunk)
-            self._parser.advance(chunk, eof=False)
+    def snapshot(self) -> Any | None:
+        """Build and return an isolated Python snapshot of the stream state, or None."""
         snap = self._parser.snapshot()
         if snap is None:
             return None
@@ -111,6 +115,36 @@ class StreamRepairer:
             if ht is list:
                 return _CowList(healed, shared=False)
             return healed
+        return snap
+
+    def feed(self, chunk: str) -> Any | None:
+        """Ingest next chunk and return an isolated Python snapshot or None.
+
+        When ``emit_every=0``, snapshots are suppressed during ``feed()`` (call
+        ``snapshot()`` on demand or ``finalize()`` at EOF). When ``emit_every > 1``,
+        the first non-``None`` snapshot is emitted immediately and subsequent
+        snapshots are emitted every ``emit_every`` non-empty chunks.
+        """
+        if not isinstance(chunk, str):
+            raise TypeError(f"Expected str for chunk, got {type(chunk).__name__}")
+        if chunk:
+            self._raw_chunks.append(chunk)
+            self._parser.advance(chunk, eof=False)
+        if self._emit_every == 0:
+            return None
+        if self._emit_every == 1:
+            return self.snapshot()
+        if self._has_emitted:
+            if chunk:
+                self._chunks_since_emit += 1
+            if self._chunks_since_emit < self._emit_every:
+                return None
+            self._chunks_since_emit = 0
+            return self.snapshot()
+        snap = self.snapshot()
+        if snap is not None:
+            self._has_emitted = True
+            self._chunks_since_emit = 0
         return snap
 
     def finalize(self, *, fill_defaults: bool = True) -> Any:
@@ -179,4 +213,6 @@ class StreamRepairer:
         self._heal_memo.clear()
         self._factory_memo.clear()
         self._last_epoch = -1
+        self._chunks_since_emit = 0
+        self._has_emitted = False
         self._parser.reset()

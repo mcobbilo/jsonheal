@@ -323,3 +323,110 @@ def test_cow_list_discarded_snapshot_wide_array_parity() -> None:
         sr.feed(raw[i : i + 4])
     assert sr.finalize() == repair(raw)
 
+
+@pytest.mark.parametrize("bad_value", [-1, True, False, "2"])
+def test_emit_every_validation_errors(bad_value: object) -> None:
+    with pytest.raises(ValueError, match="emit_every"):
+        StreamRepairer(emit_every=bad_value)  # type: ignore[arg-type]
+
+
+def test_emit_every_zero_and_on_demand_snapshot() -> None:
+    from jsonheal import repair_with_report
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "user": {"type": "string"},
+            "items": {"type": "array", "items": {"type": "integer"}},
+            "ok": {"type": "boolean"},
+        },
+        "required": ["user", "items", "ok"],
+    }
+    raw = (
+        'Sure! Here you go:\n```json\n'
+        '{"user": "Ada", "items": [1, 2, 3], "ok": true}\n```'
+    )
+    sr = StreamRepairer(emit_every=0)
+    for i in range(0, len(raw), 3):
+        assert sr.feed(raw[i : i + 3]) is None
+
+    pulled = sr.snapshot()
+    assert pulled == {"user": "Ada", "items": [1, 2, 3], "ok": True}
+    assert isinstance(pulled, dict)
+    pulled["items"].append(999)
+    assert sr.snapshot() == {"user": "Ada", "items": [1, 2, 3], "ok": True}
+    assert sr.finalize() == repair(raw)
+    assert sr.finalize_with_report().report == repair_with_report(raw).report
+
+    sr_s = StreamRepairer(schema=schema, emit_every=0)
+    for i in range(0, len(raw), 4):
+        assert sr_s.feed(raw[i : i + 4]) is None
+    assert sr_s.snapshot() == {"user": "Ada", "items": [1, 2, 3], "ok": True}
+    assert sr_s.finalize() == repair(raw, schema=schema)
+    assert sr_s.finalize_with_report().report == repair_with_report(raw, schema=schema).report
+
+
+def test_emit_every_coalescing_cadence_and_parity() -> None:
+    from jsonheal import repair_with_report
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "name": {"type": "string"},
+            "nums": {"type": "array", "items": {"type": "integer"}},
+            "flag": {"type": "boolean"},
+        },
+    }
+    raw = '<think>{"draft": 0}</think>{"name": "Grace Hopper", "nums": [10, 20, 30], "flag": true}'
+    chunks = [raw[i : i + 2] for i in range(0, len(raw), 2)]
+
+    for use_schema in (None, schema):
+        base = StreamRepairer(schema=use_schema, emit_every=1)
+        throttled = StreamRepairer(schema=use_schema, emit_every=4)
+        first_idx: int | None = None
+        emitted_offsets: list[int] = []
+
+        for idx, ch in enumerate(chunks):
+            snap_base = base.feed(ch)
+            snap_throt = throttled.feed(ch)
+            if first_idx is None:
+                if snap_base is not None:
+                    first_idx = idx
+                    assert snap_throt == snap_base
+                    emitted_offsets.append(idx)
+                else:
+                    assert snap_throt is None
+            else:
+                since = idx - first_idx
+                if since % 4 == 0:
+                    assert snap_throt == snap_base
+                    emitted_offsets.append(idx)
+                else:
+                    assert snap_throt is None
+                    # Empty chunk while throttled must not advance counter or emit
+                    assert throttled.feed("") is None
+
+        assert first_idx is not None
+        assert len(emitted_offsets) >= 3
+        assert throttled.finalize() == repair(raw, schema=use_schema)
+        assert throttled.finalize_with_report().report == repair_with_report(
+            raw, schema=use_schema
+        ).report
+
+
+def test_emit_every_reset_preserves_setting_and_clears_counter() -> None:
+    sr = StreamRepairer(emit_every=4)
+    assert sr.feed('{"a": ') == {}
+    assert sr.feed("1") is None
+    assert sr.feed(",") is None
+
+    sr.reset()
+    # Immediately emits again once new JSON begins, then throttles for 3 non-empty chunks
+    assert sr.feed("prose ") is None
+    assert sr.feed('{"b": ') == {}
+    assert sr.feed("2") is None
+    assert sr.feed(" ") is None
+    assert sr.feed(" ") is None
+    assert sr.feed("}") == {"b": 2}
+    assert sr.finalize() == {"b": 2}
+
