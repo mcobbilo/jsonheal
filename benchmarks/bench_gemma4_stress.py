@@ -364,7 +364,7 @@ def _evaluate_case(
     try:
         if schema_cls is not None:
             res = repair_with_report(raw_text, schema=schema_cls, return_instance=True)
-            batch_ok = isinstance(res.value, schema_cls)
+            batch_ok = isinstance(res.value, schema_cls) and res.report.found_json
             schema_ok = batch_ok
             stream_cmp = _stream_repair_4char(raw_text, schema_cls)
             batch_plain = repair_with_report(raw_text, schema=schema_cls).value
@@ -413,6 +413,7 @@ def _collect_live(
     model: str,
     *,
     think: bool,
+    think_budget: int = 1500,
     timeout: int,
 ) -> tuple[list[dict[str, Any]], float]:
     tags = _fetch_ollama_tags(base_url, timeout=10)
@@ -422,7 +423,7 @@ def _collect_live(
             f"(available: {tags}). Pull it with `ollama pull {model}`."
         )
 
-    # Warmup so model weights are resident before timing cases.
+    # Warmup so model weights are resident before timing cases (disable think for fast load).
     t0 = time.perf_counter()
     _ollama_generate(
         base_url,
@@ -430,20 +431,24 @@ def _collect_live(
         "Reply with OK.",
         num_predict=8,
         temperature=0.0,
-        think=think,
+        think=False,
         timeout=timeout,
     )
     warmup_s = round(time.perf_counter() - t0, 3)
-    print(f"Warmup complete for {model} in {warmup_s:.2f}s (think={think})")
+    print(
+        f"Warmup complete for {model} in {warmup_s:.2f}s "
+        f"(think={think}, think_budget={think_budget if think else 0})"
+    )
 
     corpus: list[dict[str, Any]] = []
     for case in STRESS_CASES:
+        effective_predict = case.num_predict + (think_budget if think else 0)
         t1 = time.perf_counter()
         resp = _ollama_generate(
             base_url,
             model,
             case.prompt,
-            num_predict=case.num_predict,
+            num_predict=effective_predict,
             temperature=case.temperature,
             think=think,
             timeout=timeout,
@@ -487,6 +492,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Enable Ollama native thinking mode (slower; wraps thinking in <think> tags).",
     )
     parser.add_argument(
+        "--think-budget",
+        type=int,
+        default=1500,
+        help="Extra num_predict tokens added per prompt when --think is set (default 1500).",
+    )
+    parser.add_argument(
         "--save-corpus",
         type=pathlib.Path,
         default=None,
@@ -524,6 +535,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.base_url,
                 args.model,
                 think=args.think,
+                think_budget=args.think_budget,
                 timeout=args.timeout,
             )
             if args.save_corpus is not None:

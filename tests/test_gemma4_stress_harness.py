@@ -201,3 +201,59 @@ def test_save_then_replay_roundtrip_with_mocked_ollama(
     assert mod.main(["--save-corpus", str(saved)]) == 0
     assert saved.is_file()
     assert mod.main(["--replay-corpus", str(saved)]) == 0
+
+
+def test_schema_case_with_empty_post_think_is_not_counted_recovered() -> None:
+    mod = _load_harness()
+    schema_case = next(c for c in mod.STRESS_CASES if c.case_id == "schema_trade_order")
+    row = mod._evaluate_case(
+        schema_case,
+        '<think>\ndraft {"symbol": "X"}\n</think>\n',
+        wall_s=0.1,
+        eval_tps=150.0,
+        eval_count=12,
+    )
+    assert row["found_json"] is False
+    assert row["jsonheal_ok"] is False
+    assert row["schema_hydrated_ok"] is False
+    assert row["stream_parity_ok"] is True
+    assert "fallback_default" in row["action_kinds"]
+    assert "no_json_found" in row["action_kinds"]
+
+
+def test_think_mode_adds_think_budget_to_num_predict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mod = _load_harness()
+    seen: list[tuple[str, bool, int]] = []
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    def _fake_urlopen(req_or_url: Any, timeout: int = 10) -> _FakeResp:
+        if isinstance(req_or_url, str) and req_or_url.endswith("/api/tags"):
+            return _FakeResp(json.dumps({"models": [{"name": "gemma4:26b"}]}).encode("utf-8"))
+        body = json.loads(req_or_url.data.decode("utf-8"))
+        prompt = body["prompt"]
+        seen.append((prompt, bool(body["think"]), int(body["options"]["num_predict"])))
+        if prompt == "Reply with OK.":
+            raw = "OK"
+        else:
+            match = next(c for c in mod.STRESS_CASES if c.prompt == prompt)
+            raw = _build_fixture_raw(match.case_id)
+        return _FakeResp(
+            json.dumps(
+                {"response": raw, "eval_count": 40, "eval_duration": 250_000_000}
+            ).encode("utf-8")
+        )
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", _fake_urlopen)
+    assert mod.main(["--think", "--think-budget", "1500"]) == 0
+    assert seen[0] == ("Reply with OK.", False, 8)
+    for idx, case in enumerate(mod.STRESS_CASES, start=1):
+        assert seen[idx][1] is True
+        assert seen[idx][2] == case.num_predict + 1500
