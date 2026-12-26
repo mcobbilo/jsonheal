@@ -165,6 +165,15 @@ uv run --isolated --no-project --with . --with jiter --with json-repair \
     python -u benchmarks/bench_vs_competitors.py
 ```
 
+### Local Gemma 4 (`gemma4:26b`) Stress Harness
+
+Run 20 unconstrained Ollama completions across freeform nested JSON, truncated EOF cutoffs, dataclass schema hydration, and `<think>` draft overrides—verifying both batch `repair_with_report()` and 4-char token `StreamRepairer` parity:
+
+```bash
+uv run python -u benchmarks/bench_gemma4_stress.py --save-corpus corpus.json --json-out report.json
+uv run python -u benchmarks/bench_gemma4_stress.py --replay-corpus corpus.json
+```
+
 ---
 
 ## Boundary Notes
